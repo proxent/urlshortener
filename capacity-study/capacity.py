@@ -308,6 +308,8 @@ FROM "Url";""")
         cpu_samples = []
         hit_samples = []
         next_snapshot = 10
+        arrival_start = None
+        arrival_marker = out / f"{phase}.json.arrival-start"
         with (out / f"{phase}.log").open("w") as log:
             command = ["taskset", "-c", ",".join(map(str, generator)), self.args.k6, "run", "--quiet",
                        "--summary-export", str(out / f"{phase}.json"), str(HERE / "capacity-load.js")]
@@ -320,6 +322,8 @@ FROM "Url";""")
                 while child.poll() is None:
                     time.sleep(.5)
                     now = time.monotonic()
+                    if arrival_start is None and arrival_marker.exists():
+                        arrival_start = now - begin
                     cpu = proc_cpu(child.pid)
                     ticks = system_cpu(names)
                     if cpu is not None:
@@ -332,8 +336,8 @@ FROM "Url";""")
                                                 idle=(idle/sum(totals) if sum(totals) else 0),
                                                 steal=(steal/sum(totals) if sum(totals) else 0)))
                         last, previous_cpu, previous_cores = now, cpu, ticks
-                    if database and now - begin >= next_snapshot and next_snapshot <= seconds:
-                        hit_samples.append(dict(seconds=round(now-begin, 3), hits=self.hits(database)))
+                    if database and arrival_start is not None and now - begin - arrival_start >= next_snapshot and next_snapshot <= seconds:
+                        hit_samples.append(dict(seconds=round(now-begin-arrival_start, 3), hits=self.hits(database)))
                         next_snapshot += 10
                     if now - begin > seconds + 42:
                         raise TimeoutError("k6 exceeded the phase's time limit")
@@ -348,9 +352,13 @@ FROM "Url";""")
             raise RuntimeError(f"k6 exited {child.returncode}; see {out}/{phase}.log")
         metrics = json.loads((out / f"{phase}.json").read_text())["metrics"]
         # VU creation and shutdown are outside the main arrival window. Keep the samples for auditing.
-        window = [row["cpu_cores"] / len(generator) for row in cpu_samples if 3 <= row["t"] <= seconds]
+        if arrival_start is None:
+            raise RuntimeError("Driver did not mark the scheduled measurement window")
+        window = [row["cpu_cores"] / len(generator) for row in cpu_samples
+                  if arrival_start + .5 <= row["t"] <= arrival_start + seconds]
         p95 = statistics.quantiles(window, n=20, method="inclusive")[18] if len(window) > 2 else 1
         result = {"exit": child.returncode, "client_cpu_p95": round(p95, 3),
+                  "driver_setup_seconds": round(arrival_start, 3),
                   "dropped": metrics["dropped_iterations"]["count"],
                   "max_vus": metrics.get("vus", {}).get("max", 0)}
         if "generator_lag_ms" in metrics:

@@ -84,7 +84,7 @@ func check(err error) {
 
 func main() {
 	if len(os.Args) == 2 && os.Args[1] == "version" {
-		fmt.Printf("capacity-go 2 (%s %s/%s)\n", runtime.Version(), runtime.GOOS, runtime.GOARCH)
+		fmt.Printf("capacity-go 3 (%s %s/%s)\n", runtime.Version(), runtime.GOOS, runtime.GOARCH)
 		return
 	}
 	if len(os.Args) == 2 && os.Args[1] == "prime" {
@@ -146,6 +146,40 @@ func prime() int {
 	fmt.Printf("{\"completed\":%d,\"failed\":%d,\"elapsed_seconds\":%.3f}\n", total.count, total.failed, time.Since(begin).Seconds())
 	if total.failed != 0 || total.count != 40000 { return 99 }
 	return 0
+}
+
+/* Open and retain a bounded HTTP/1.1 connection pool before the scheduled window.
+   Health requests are setup traffic, not redirects or link creation. Each response
+   body is held until all headers arrive, preventing reuse before every connection
+   has been established. */
+func preconnect(client *http.Client, origins []string) {
+	const perOrigin = 128
+	release := make(chan struct{})
+	ready := make(chan bool, perOrigin*len(origins))
+	var wg sync.WaitGroup
+	for _, origin := range origins {
+		for i := 0; i < perOrigin; i++ {
+			wg.Add(1)
+			go func(origin string) {
+				defer wg.Done()
+				r, err := client.Get(origin+"/healthz")
+				if err != nil {
+					ready <- false
+					return
+				}
+				ready <- r.StatusCode == http.StatusOK
+				<-release
+				io.Copy(io.Discard, r.Body)
+				r.Body.Close()
+			}(origin)
+		}
+	}
+	ok:=true
+	for i:=0;i<perOrigin*len(origins);i++ { if !<-ready { ok=false } }
+	close(release)
+	wg.Wait()
+	if !ok { panic("Failed to prime isolated HTTP connection pool") }
+	fmt.Printf("preconnected %d HTTP requests across two isolated replicas\n", perOrigin*len(origins))
 }
 
 func run() int {
@@ -247,6 +281,9 @@ func run() int {
 
 	report := metrics{}
 	scheduledLatency := os.Getenv("CAPACITY_LATENCY_CLOCK") == "scheduled"
+	runtime.GC()
+	preconnect(client, origins)
+	time.Sleep(250*time.Millisecond)
 	gate := schedule(&redirectOp, &shortenOp, phase, out, report, scheduledLatency)
 	encoded, err := json.MarshalIndent(map[string]any{"metrics": report}, "", "  ")
 	check(err)
@@ -262,6 +299,7 @@ func schedule(a, b *scenario, phase, out string, report metrics, scheduledLatenc
 	if scheduledLatency {
 		maxLate = 250 * time.Millisecond
 	}
+	check(os.WriteFile(out+".arrival-start", []byte("ready\n"), 0644))
 	start := time.Now().Add(50 * time.Millisecond)
 	var wg sync.WaitGroup
 	next := func(s *scenario) time.Duration {

@@ -1,0 +1,75 @@
+name: Parallel steady-state 10k with preconnected HTTP driver
+
+on:
+  push:
+    branches:
+      - codex/http-prisma-steady-20261204
+
+permissions:
+  contents: read
+
+jobs:
+  confirmation:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 7
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - profile: 700m
+            app: "0.7"
+            db: "0.95"
+            repeat: a
+            seed: 2229673195
+          - profile: 700m
+            app: "0.7"
+            db: "0.95"
+            repeat: b
+            seed: 597283485
+          - profile: 700m
+            app: "0.7"
+            db: "0.95"
+            repeat: c
+            seed: 4122058609
+          - profile: 800m
+            app: "0.8"
+            db: "0.75"
+            repeat: a
+            seed: 2229673195
+          - profile: 800m
+            app: "0.8"
+            db: "0.75"
+            repeat: b
+            seed: 597283485
+          - profile: 800m
+            app: "0.8"
+            db: "0.75"
+            repeat: c
+            seed: 4122058609
+    env:
+      GOGC: "400"
+      GOMEMLIMIT: "1536MiB"
+      IMAGE: local/http-prisma-confirm:${{ github.sha }}
+      DATABASE_IMAGE: postgres@sha256:83abe4d94e4c5087eb7c3d2663ca876a9e6023746e5be468fda1d6e7152b4054
+      GO_IMAGE: golang@sha256:f6751d823c26342f9506c03797d2527668d095b0a15f1862cddb4d927a7a4ced
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build candidate and isolated driver
+        run: |
+          docker pull --platform linux/arm64 "$DATABASE_IMAGE" &
+          docker pull --platform linux/arm64 "$GO_IMAGE" &
+          docker build -t "$IMAGE" .
+          wait
+          docker run --rm --network none -e CGO_ENABLED=0 -v "$PWD/capacity-study:/lab" -w /lab "$GO_IMAGE" go build -trimpath -o capacity-client capacity-client.go
+      - name: Confirm all scheduled arrivals with warm connections
+        run: |
+          python3 capacity-study/capacity.py --image "$IMAGE" --db-image "$DATABASE_IMAGE" --source "${{ github.sha }}"             --k6 "$PWD/capacity-study/capacity-client" --bridge --scheduled-latency --allow-store-change --prime-cache             --app-cpu-limit "${{ matrix.app }}" --db-cpu-limit "${{ matrix.db }}"             --rate 10000 --trial-seed "${{ matrix.seed }}" --warmup-rate 3200 --explore-warmup 8 --explore-measure 45             --redirect-inflight 2500 --shorten-inflight 400 --out /tmp/http-prisma-confirm
+      - name: Archive exact scheduled response samples
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: http-prisma-steady-${{ matrix.profile }}-${{ matrix.repeat }}-arm64
+          path: /tmp/http-prisma-confirm
+          retention-days: 14
