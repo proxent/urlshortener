@@ -1,4 +1,4 @@
-name: SLO capacity with independently calibrated native generator
+name: Rust 70k–100k capacity on fixed Neoverse-N2 service quotas
 on:
   push:
     branches:
@@ -16,78 +16,12 @@ env:
   GOGC: 'off'
   GOMEMLIMIT: '3072MiB'
 jobs:
-  discover:
+  measure:
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 20
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        variant: [node, go, rust]
-    steps:
-      - name: Require four-core Neoverse-N2 runner
-        run: |
-          test "$(nproc)" = 4
-          lscpu | grep -F 'Neoverse-N2'
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Build and self-test generator, no application or DB involved
-        run: |
-          docker pull --platform linux/arm64 "$DRIVER_IMAGE"
-          cd capacity-study
-          g++ -std=c++20 -O3 -pthread native-calibration-client.cpp -o native-client -lz
-          g++ -std=c++20 -O3 -pthread -static native-fixture.cpp -o native-fixture
-          ./native-client selftest
-          docker run --rm --network none -e CGO_ENABLED=0 -v "$PWD:/lab" -w /lab "$DRIVER_IMAGE" go build -trimpath -o boundary-client capacity-boundary-client.go
-          cat > native-driver <<'EOF'
-          #!/bin/sh
-          base="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
-          if [ "$1" = prime ]; then exec "$base/boundary-client" "$@"; fi
-          exec "$base/native-client" "$@"
-          EOF
-          chmod +x native-driver
-      - name: Independent same-host 70k RPS calibration (45s, exclusive generator core)
-        run: |
-          ulimit -n 65535
-          python3 capacity-study/calibrate-generator.py --client native --cores 1 --rates 70000 --seconds 45 \
-            --source '${{ github.sha }}' --driver "$PWD/capacity-study/native-client" --fixture "$PWD/capacity-study/native-fixture" \
-            --out /tmp/host-calibration
-          python3 -c 'import json; v=json.load(open("/tmp/host-calibration/result.json")); assert v["max_calibration_pass"]==70000 and all(t["passed"] for t in v["outcomes"])'
-      - uses: actions/download-artifact@v4
-        with:
-          name: language-arm64-images
-          path: /tmp/language-images
-          run-id: 47278677593
-          github-token: ${{ github.token }}
-      - name: Load exact prior images; no builds or registry push
-        run: |
-          gzip -dc /tmp/language-images/images.tar.gz | docker load
-          docker pull --platform linux/arm64 "$DB_IMAGE"
-      - name: Discover capacity on identical service quotas, exclusive calibrated driver
-        run: |
-          ulimit -n 65535
-          python3 capacity-study/language-boundary.py --mode discover --variant '${{ matrix.variant }}' \
-            --source '${{ github.sha }}' --driver "$PWD/capacity-study/native-driver" --native-binary "$PWD/capacity-study/native-client" --calibration /tmp/host-calibration --out /tmp/native-results
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: native-boundary-calibration-discover-${{ matrix.variant }}
-          path: /tmp/host-calibration
-          retention-days: 14
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: native-boundary-discovery-${{ matrix.variant }}
-          path: /tmp/native-results
-          retention-days: 14
-  confirm:
-    needs: discover
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 24
-    strategy:
-      fail-fast: false
-      matrix:
-        variant: [node, go, rust]
         repeat: [0, 1, 2]
     steps:
       - name: Require four-core Neoverse-N2 runner
@@ -112,13 +46,13 @@ jobs:
           exec "$base/native-client" "$@"
           EOF
           chmod +x native-driver
-      - name: Independent same-host 70k RPS calibration (45s, exclusive generator core)
+      - name: Independent same-host 100k RPS calibration (45s, two generator cores)
         run: |
           ulimit -n 65535
-          python3 capacity-study/calibrate-generator.py --client native --cores 1 --rates 70000 --seconds 45 \
+          python3 capacity-study/calibrate-generator.py --client native --cores 2 --rates 100000 --seconds 45 --repeat '${{ matrix.repeat }}' \
             --source '${{ github.sha }}' --driver "$PWD/capacity-study/native-client" --fixture "$PWD/capacity-study/native-fixture" \
             --out /tmp/host-calibration
-          python3 -c 'import json; v=json.load(open("/tmp/host-calibration/result.json")); assert v["max_calibration_pass"]==70000 and all(t["passed"] for t in v["outcomes"])'
+          python3 -c 'import json; v=json.load(open("/tmp/host-calibration/result.json")); assert v["max_calibration_pass"]==100000 and all(t["passed"] for t in v["outcomes"])'
       - uses: actions/download-artifact@v4
         with:
           name: language-arm64-images
@@ -129,24 +63,22 @@ jobs:
         run: |
           gzip -dc /tmp/language-images/images.tar.gz | docker load
           docker pull --platform linux/arm64 "$DB_IMAGE"
-      - uses: actions/download-artifact@v4
-        with:
-          name: native-boundary-discovery-${{ matrix.variant }}
-          path: /tmp/native-input
-      - name: Independently confirm adjacent throughput levels
+      - name: Measure fixed Rust service layout with shared-core validity gates
         run: |
           ulimit -n 65535
-          python3 capacity-study/language-boundary.py --mode confirm --variant '${{ matrix.variant }}' --repeat '${{ matrix.repeat }}' \
-            --source '${{ github.sha }}' --driver "$PWD/capacity-study/native-driver" --native-binary "$PWD/capacity-study/native-client" --calibration /tmp/host-calibration --discovery /tmp/native-input/result.json --out /tmp/native-results
+          python3 capacity-study/rust-boundary.py --mode confirm --variant rust --repeat '${{ matrix.repeat }}' \
+            --rates 70000,80000,90000,95000,100000 --source '${{ github.sha }}' \
+            --driver "$PWD/capacity-study/native-driver" --native-binary "$PWD/capacity-study/native-client" \
+            --calibration /tmp/host-calibration --out /tmp/study/shared-boundary-confirm-rust-${{ matrix.repeat }}
+      - name: Independently recompute SLO and counters from every scheduled request
+        run: |
+          cp capacity-study/verify-rust.mjs /tmp/study/
+          node /tmp/study/verify-rust.mjs
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: native-boundary-calibration-confirm-${{ matrix.variant }}-${{ matrix.repeat }}
-          path: /tmp/host-calibration
-          retention-days: 14
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: native-boundary-confirm-${{ matrix.variant }}-${{ matrix.repeat }}
-          path: /tmp/native-results
-          retention-days: 14
+          name: rust-capacity-rep-${{ matrix.repeat }}-attempt-${{ github.run_attempt }}
+          path: |
+            /tmp/host-calibration
+            /tmp/study
+          retention-days: 7
