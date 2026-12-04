@@ -405,12 +405,8 @@ FROM "Url";""")
             if self.args.profile_mode:
                 self.profile_signal(out, False)
             expected = baseline + measure["redirect"]["success"] + 2
-            drained = []
-            for delay in (0, 1, 2, 3, 4, 5, 7, 10, 12):
-                time.sleep(max(0, ended + delay - time.monotonic()))
-                drained.append(dict(seconds=round(time.monotonic() - ended, 3), hits=self.hits(database)))
-                if drained[-1]["hits"] >= expected:
-                    break
+            upper = baseline + measure["redirect"]["completed"] + 2
+            drained, post_stable = self.drained_warmup(database, origins, expected, upper)
             audit = dict(baseline=baseline, baseline_stable=baseline_stable, minimum_expected=expected, drain=drained)
             file_json(out / "hit-audit.json", audit)
             file_json(out / "container-cpu.json", {name: {key: value - before[name].get(key, 0)
@@ -435,7 +431,7 @@ FROM "Url";""")
                 "hit_count_pending", "hit_count_in_flight")}
             stored = self.psql(database, 'SELECT count(*), sum("hitCount") FROM "Url"')
             maximum_expected = baseline + measure["redirect"]["completed"] + 2
-            counter_ok = (baseline_stable and expected <= collector_stats["total"] <= maximum_expected
+            counter_ok = (baseline_stable and post_stable and expected <= collector_stats["total"] <= maximum_expected
                           and collector_stats["dropped"] == 0
                           and metrics["hit_count_sent_total"] == collector_stats["total"]
                           and all(metrics[key] == 0 for key in metrics if key != "hit_count_sent_total")
@@ -577,8 +573,8 @@ def main():
     parser.add_argument("--baseline-source")
     parser.add_argument("--pair-order", choices=("ab", "ba"), default="ab")
     parser.add_argument("--allow-store-change", action="store_true")
-    parser.add_argument("--app-cpu-limit", choices=("0.7", "1.0"), default="0.7")
-    parser.add_argument("--db-cpu-limit", choices=("0.95", "0.35"), default="0.95")
+    parser.add_argument("--app-cpu-limit", choices=("0.7", "0.8", "1.0"), default="0.7")
+    parser.add_argument("--db-cpu-limit", choices=("0.95", "0.75", "0.35"), default="0.95")
     parser.add_argument("--db-image", required=True)
     parser.add_argument("--source", required=True)
     parser.add_argument("--out", type=Path, required=True)
@@ -590,6 +586,7 @@ def main():
     parser.add_argument("--measure", type=int, default=75)
     parser.add_argument("--repeats", type=int, default=4)
     parser.add_argument("--rate", type=int, help="run one discovery trial instead of the full study")
+    parser.add_argument("--trial-seed", type=int, help="preassigned independent confirmation seed")
     parser.add_argument("--verify-rates", help="confirm one or two specified RPS values")
     parser.add_argument("--explore-rates", help="comma-separated ascending discovery RPS values")
     parser.add_argument("--explore-only", action="store_true")
@@ -603,7 +600,7 @@ def main():
     parser.add_argument("--shorten-inflight", type=int, default=125)
     parser.add_argument("--scheduled-latency", action="store_true")
     args = parser.parse_args()
-    if (args.app_cpu_limit, args.db_cpu_limit) not in (("0.7", "0.95"), ("1.0", "0.35")):
+    if (args.app_cpu_limit, args.db_cpu_limit) not in (("0.7", "0.95"), ("0.8", "0.75"), ("1.0", "0.35")):
         raise ValueError("Keep the total app+DB+collector CPU quota unchanged")
     args.coarse = CLOSEST_RPS
     if args.explore_rates:
@@ -628,7 +625,7 @@ def main():
             file_json(lab.out / "result.json", result)
             print("RESULT " + json.dumps(result, separators=(",", ":")), flush=True)
         elif args.rate:
-            lab.trial(args.rate, "probe")
+            lab.trial(args.rate, "probe", args.trial_seed)
         else:
             if args.verify_rates:
                 rates = sorted(set(int(rate) for rate in args.verify_rates.split(",")))
