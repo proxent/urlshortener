@@ -43,6 +43,7 @@
     "overrides": {
       "@prisma/config@6.19.3>deepmerge-ts": "8.0.0",
       "@prisma/config@6.19.3>effect": "3.22.1",
+      "cross-spawn@>=7.0.0 <7.1.2": "7.1.2",
       "defu@<6.1.5": "^6.1.5",
       "path-to-regexp@>=8.0.0 <8.4.0": "^8.4.0"
     }
