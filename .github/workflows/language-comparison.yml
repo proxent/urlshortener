@@ -1,4 +1,4 @@
-name: Rust SLO boundary grid on unchanged four-core N2 service layout
+name: Rust upper boundary with two preconnected workers on one exclusive CPU
 on:
   push:
     branches:
@@ -18,25 +18,12 @@ env:
 jobs:
   measure:
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 25
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         repeat: [0, 1, 2]
-        band: [lower, middle, upper]
-    env:
-      BAND: ${{ matrix.band }}
     steps:
-      - name: Select predeclared workload levels for this independent host
-        run: |
-          case "$BAND" in
-            lower)  rates=96000,97000,98000,99000,100000,101000; calibrate=98000,101000 ;;
-            middle) rates=102000,103000,104000,105000,106000,107000; calibrate=104000,107000 ;;
-            upper)  rates=108000,109000,110000,112000,115000; calibrate=110000,115000 ;;
-            *) exit 1 ;;
-          esac
-          echo "RATES=$rates" >> "$GITHUB_ENV"
-          echo "CAL_RATES=$calibrate" >> "$GITHUB_ENV"
       - name: Require four-core Neoverse-N2 runner
         run: |
           test "$(nproc)" = 4
@@ -48,7 +35,7 @@ jobs:
         run: |
           docker pull --platform linux/arm64 "$DRIVER_IMAGE"
           cd capacity-study
-          g++ -std=c++20 -O3 -pthread native-rust-upper.cpp -o native-client -lz
+          g++ -std=c++20 -O3 -pthread native-rust-exclusive-upper.cpp -o native-client -lz
           g++ -std=c++20 -O3 -pthread -static native-fixture.cpp -o native-fixture
           ./native-client selftest
           docker run --rm --network none -e CGO_ENABLED=0 -v "$PWD:/lab" -w /lab "$DRIVER_IMAGE" go build -trimpath -o boundary-client capacity-boundary-client.go
@@ -59,13 +46,13 @@ jobs:
           exec "$base/native-client" "$@"
           EOF
           chmod +x native-driver
-      - name: Independent same-host band-specific upper-rate calibration (45s, two generator cores)
+      - name: Independent same-host Qualify each offered rate independently on one exclusive N2 core
         run: |
           ulimit -n 65535
-          python3 capacity-study/calibrate-upper.py --client native --cores 2 --rates "$CAL_RATES" --seconds 45 --repeat '${{ matrix.repeat }}' \
+          python3 capacity-study/calibrate-upper.py --client native --cores 1 --rates 98000,100000,102000,104000,106000,108000,110000 --seconds 45 --repeat '${{ matrix.repeat }}' \
             --source '${{ github.sha }}' --driver "$PWD/capacity-study/native-client" --fixture "$PWD/capacity-study/native-fixture" \
             --out /tmp/host-calibration
-          echo "Host calibration recorded"
+          echo "Per-rate calibration completed"
       - uses: actions/download-artifact@v4
         with:
           name: language-arm64-images
@@ -76,26 +63,26 @@ jobs:
         run: |
           gzip -dc /tmp/language-images/images.tar.gz | docker load
           docker pull --platform linux/arm64 "$DB_IMAGE"
-      - name: Check calibration for this band
+      - name: Check for qualified rates
         id: eligible
         run: python3 -c 'import json, os; v=json.load(open("/tmp/host-calibration/result.json")); print("ready="+str(bool(v["max_calibration_pass"])).lower(), file=open(os.environ["GITHUB_OUTPUT"],"a"))'
-      - name: Measure fixed Rust service layout with shared-core validity gates
+      - name: Measure only rates passed by the same exclusive generator core
         if: steps.eligible.outputs.ready == 'true'
         run: |
           ulimit -n 65535
-          python3 capacity-study/rust-upper.py --mode confirm --variant rust --repeat '${{ matrix.repeat }}' \
-            --rates "$RATES" --source '${{ github.sha }}' \
+          python3 capacity-study/rust-exclusive-upper.py --mode confirm --variant rust --repeat '${{ matrix.repeat }}' \
+            --rates 98000,100000,102000,104000,106000,108000,110000 --source '${{ github.sha }}' \
             --driver "$PWD/capacity-study/native-driver" --native-binary "$PWD/capacity-study/native-client" \
-            --calibration /tmp/host-calibration --out /tmp/study/shared-boundary-confirm-rust-${{ matrix.repeat }}
+            --calibration /tmp/host-calibration --out /tmp/study/boundary-confirm-rust-${{ matrix.repeat }}
       - name: Independently recompute SLO and counters from every scheduled request
         if: steps.eligible.outputs.ready == 'true'
         run: |
-          cp capacity-study/verify-rust-upper.mjs /tmp/study/verify-rust.mjs
+          cp capacity-study/verify-rust-dedicated.mjs /tmp/study/verify-rust.mjs
           node /tmp/study/verify-rust.mjs
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: rust-upper-${{ matrix.band }}-rep-${{ matrix.repeat }}-attempt-${{ github.run_attempt }}
+          name: rust-exclusive-upper-rep-${{ matrix.repeat }}-attempt-${{ github.run_attempt }}
           path: |
             /tmp/host-calibration
             /tmp/study
