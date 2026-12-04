@@ -66,6 +66,11 @@ async fn main() {
         h
     }).collect();
     let state = Arc::new(Fixture { redirects, headers, reads:0.into(), writes:0.into(), bad:0.into() });
+    if std::env::args().nth(1).as_deref() == Some("--selftest") {
+        assert_eq!(state.redirects.len(), 20_000);
+        println!("Axum calibration fixture ready");
+        return;
+    }
     let app = Router::new().fallback(respond).with_state(state.clone());
     let listener = tokio::net::TcpListener::bind(("0.0.0.0",3000)).await.unwrap();
     let mut term = signal(SignalKind::terminate()).unwrap();

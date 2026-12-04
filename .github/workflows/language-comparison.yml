@@ -70,6 +70,7 @@ jobs:
           docker image inspect -f '{{json .RepoDigests}}' rust:1-bookworm
           docker run --rm -v /tmp/axum-fixture:/build -w /build rust:1-bookworm cargo build --release
           cp /tmp/axum-fixture/target/release/rust-calibration-fixture capacity-study/axum-fixture-bin
+          docker run --rm --network none -v "$PWD/capacity-study/axum-fixture-bin:/fixture:ro" --entrypoint /fixture "$RUST_IMAGE" --selftest
           python3 - <<'PY'
           import tomllib
           from pathlib import Path
@@ -83,7 +84,7 @@ jobs:
       - name: Qualify the exact client against the independent Axum fixture on one N2 core
         run: |
           ulimit -n 65535
-          python3 capacity-study/calibrate-generator.py --client native --cores 1 --rates 80000,85000,90000,95000,100000 --seconds 45 --repeat '${{ matrix.repeat }}' \
+          DRIVER_IMAGE="$RUST_IMAGE" python3 capacity-study/qualify-axum.py --client native --cores 1 --rates 80000,85000,90000,95000,100000 --seconds 45 --repeat '${{ matrix.repeat }}' \
             --source '${{ github.sha }}' --driver "$PWD/capacity-study/native-client" --fixture "$PWD/capacity-study/axum-fixture-bin" \
             --out /tmp/host-calibration
           echo "Independent calibration completed"
