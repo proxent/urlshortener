@@ -1,0 +1,84 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: url-shortener-hit-collector
+  namespace: url-shortener
+  labels:
+    app: url-shortener-hit-collector
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: url-shortener-hit-collector
+  template:
+    metadata:
+      labels:
+        app: url-shortener-hit-collector
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      imagePullSecrets:
+        - name: ocir-secret
+      containers:
+        - name: hit-collector
+          image: phx.ocir.io/ax4dlruayn0q/url-shortener-repository:sha-d5e1141
+          imagePullPolicy: IfNotPresent
+          command: ["node", "dist/hitCollector.js"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          ports:
+            - name: collector
+              containerPort: 3001
+          env:
+            - name: HIT_COLLECTOR_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: url-shortener-hit-collector-auth
+                  key: HIT_COLLECTOR_TOKEN
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: collector
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 6
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: collector
+            periodSeconds: 20
+            timeoutSeconds: 2
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 150m
+              memory: 256Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: url-shortener-hit-collector
+  namespace: url-shortener
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+spec:
+  type: ClusterIP
+  selector:
+    app: url-shortener-hit-collector
+  ports:
+    - name: collector
+      port: 3001
+      targetPort: collector

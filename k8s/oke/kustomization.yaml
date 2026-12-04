@@ -7,10 +7,12 @@ resources:
 - externalsecret.yaml
 - deployment.yaml
 - service.yaml
+- hit-collector.yaml
+- hit-collector-networkpolicy.yaml
 - issuer.yaml
 - ingress.yaml
 
 images:
-- digest: sha256:2b3341b29c0ca2a4b0eaba02447130d84bed777ac51b2e365675e4b8ebaf82d2
+- digest: sha256:741bfd478748a435730e971fe0488d7c54f50b82e2859339b4df2ef072bf07e4
   name: phx.ocir.io/ax4dlruayn0q/url-shortener-repository
   newName: phx.ocir.io/ax4dlruayn0q/url-shortener-repository
