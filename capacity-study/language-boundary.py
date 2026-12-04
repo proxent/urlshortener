@@ -13,8 +13,8 @@ IMAGE_IDS={
   "go":"sha256:4383a0ce4a230d25b3abcb0a419eb033b3c54d2224b5a03ad4e31b393213dc94 arm64",
   "rust":"sha256:be24b96601a5c6970a48b350a717935f55be8dad002bbc5b190c36fe4b34743b arm64",
 }
-COARSE={"node":[10000,13000,16000,20000,26000,34000,44000,56000,72000],
-        "go":[10000,20000,28000,36000,45000,56000,72000],
+COARSE={"node":[10000,16000,18000,20000,26000,34000,44000,56000,72000],
+        "go":[10000,24000,30000,36000,45000,56000,72000],
         "rust":[10000,24000,36000,48000,60000,72000]}
 GRID=1000
 p=argparse.ArgumentParser()
@@ -35,6 +35,11 @@ a=SimpleNamespace(out=c.out,cpus=None,image=images["node"],db_image=os.environ["
     warmup_rate=3200,explore_warmup=8,explore_measure=20,warmup=15,measure=45,
     redirect_inflight=12000,shorten_inflight=2000,retry_invalid=0,grid=GRID)
 l=Lab(a)
+# Keep the tested service caps/cpusets unchanged. Give the generator spare time
+# on the DB/collector CPU as well as its dedicated core; verify that this shared
+# core retains headroom for each valid trial.
+a.shared_driver=len(l.cores)==4
+if a.shared_driver: l.cores.append(l.cores[2])
 def outcome(t):
     if not t["valid"]:return "invalid"
     return "pass" if t["passed"] else "fail"
@@ -59,6 +64,10 @@ try:
     meta["driver_sha256"]=hashlib.sha256(Path(c.driver).read_bytes()).hexdigest()
     meta["boundary_harness_sha256"]=hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
     meta["mode"]=c.mode
+    meta["driver_shared_db_core"]=a.shared_driver
+    meta["driver_cores"]=l.cores[3:]
+    meta["service_cores"]=l.cores[:3]
+    meta["shared_idle_gate"]={"median_min":.10,"p05_strict_min":.02}
     meta["grid_rps"]=GRID
     module.file_json(l.out/"environment.json",meta)
     if model!="Neoverse-N2":raise RuntimeError("Require same ARM64 Neoverse-N2 model as original comparison")
@@ -102,7 +111,7 @@ try:
         # order is rotated to control for run order.
         rates=[max(GRID,low-GRID),low,low+GRID]
         order=[rates[(i+c.repeat)%3] for i in range(3)]
-        seed=[2229673195,597283485,4122058609][c.repeat]
+        seed=[1376550107,2498171313,391725015][c.repeat]
         evidence={}
         for r in order:
             evidence[r]=outcome(run(r,"confirm",seed))

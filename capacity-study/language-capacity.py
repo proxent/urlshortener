@@ -433,7 +433,9 @@ FROM "Url";""")
                         steal = sum(ticks[name][7] - previous_cores[name][7] for name in ticks)
                         cpu_samples.append(dict(t=now-begin, cpu_cores=round(usage, 4),
                                                 idle=(idle/sum(totals) if sum(totals) else 0),
-                                                steal=(steal/sum(totals) if sum(totals) else 0)))
+                                                steal=(steal/sum(totals) if sum(totals) else 0),
+                                                per_core_idle={name: ((ticks[name][3]-previous_cores[name][3])/
+                                                    max(1,sum(ticks[name])-sum(previous_cores[name]))) for name in ticks}))
                         last, previous_cpu, previous_cores = now, cpu, ticks
                     if database and arrival_start is not None and now - begin - arrival_start >= next_snapshot and next_snapshot <= seconds:
                         hit_samples.append(dict(seconds=round(now-begin-arrival_start, 3), hits=self.hits(database)))
@@ -460,6 +462,11 @@ FROM "Url";""")
                   "driver_setup_seconds": round(arrival_start, 3),
                   "dropped": metrics["dropped_iterations"]["count"],
                   "max_vus": metrics.get("vus", {}).get("max", 0)}
+        if getattr(self.args,"shared_driver",False):
+            share=f"cpu{self.cores[2]}"
+            idles=[row["per_core_idle"][share] for row in cpu_samples if arrival_start+.5<=row["t"]<=arrival_start+seconds]
+            result["shared_core_idle_median"]=statistics.median(idles) if idles else 0
+            result["shared_core_idle_p05"]=statistics.quantiles(idles,n=20,method="inclusive")[0] if len(idles)>2 else 0
         if "generator_lag_ms" in metrics:
             result["client_schedule_lag_p99_ms"] = metrics["generator_lag_ms"]["p(99)"]
             result["client_schedule_lag_p999_ms"] = metrics["generator_lag_ms"].get("p(99.9)", 0)
@@ -556,7 +563,9 @@ FROM pg_stat_statements ORDER BY total_exec_time DESC;""", csv=True)
         valid = (measure["client_cpu_p95"] < .80
                  and measure.get("client_schedule_lag_p99_ms", 0) < 5
                  and measure.get("client_late", 0) == 0
-                 and (not self.args.scheduled_latency or measure.get("client_schedule_lag_p999_ms", 0) < 20))
+                 and (not self.args.scheduled_latency or measure.get("client_schedule_lag_p999_ms", 0) < 20)
+                 and (not getattr(self.args,"shared_driver",False) or
+                      (measure.get("shared_core_idle_median",0)>=.10 and measure.get("shared_core_idle_p05",0)>.02)))
         passed = all([
             valid, measure["exit"] == 0, measure["dropped"] == 0, counter_ok,
             all(state["Running"] for state in states.values()),

@@ -1,4 +1,4 @@
-name: ARM64 language SLO capacity boundary (isolated)
+name: ARM64 language SLO capacity boundary (two-core driver, isolated)
 on:
   push:
     branches:
@@ -47,7 +47,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: boundary-discovery-${{ matrix.variant }}
+          name: shared-boundary-discovery-${{ matrix.variant }}
           path: /tmp/boundary-discovery
           retention-days: 14
   confirm:
@@ -78,7 +78,7 @@ jobs:
           docker run --rm --network none -e CGO_ENABLED=0 -v "$PWD/capacity-study:/lab" -w /lab "$DRIVER_IMAGE" go build -trimpath -o boundary-client capacity-boundary-client.go
       - uses: actions/download-artifact@v4
         with:
-          name: boundary-discovery-${{ matrix.variant }}
+          name: shared-boundary-discovery-${{ matrix.variant }}
           path: /tmp/boundary-input
       - name: Independent confirmation at adjacent grid points
         run: |
@@ -88,6 +88,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: boundary-confirm-${{ matrix.variant }}-${{ matrix.repeat }}
+          name: shared-boundary-confirm-${{ matrix.variant }}-${{ matrix.repeat }}
           path: /tmp/boundary-confirmation
           retention-days: 14
