@@ -164,6 +164,8 @@ FROM "Url";""")
             "collector_placement": "shares the DB core",
             "profile_mode": self.args.profile_mode,
             "app_variant": self.args.variant,
+            "baseline_source": self.args.baseline_source,
+            "prime_cache": self.args.prime_cache,
             "app_image": call(["docker", "image", "inspect", "--format", "{{.Id}} {{.Architecture}} {{json .RepoDigests}}", self.args.image]),
             "db_image": call(["docker", "image", "inspect", "--format", "{{.Id}} {{.Architecture}} {{json .RepoDigests}}", self.args.db_image]),
             "app_module_sha256": module,
@@ -259,15 +261,39 @@ FROM "Url";""")
     def hits(self, database):
         return self.collector_stats()["total"]
 
-    def drained_warmup(self, database):
+    def prime(self, out, origins):
+        env = dict(os.environ, TARGET=",".join(origins), SEED_FILE=str(self.seed_file),
+                   GOMAXPROCS=str(len(self.cores[3:])), HTTP_PROXY="", HTTPS_PROXY="", ALL_PROXY="")
+        result = json.loads(call(["taskset", "-c", ",".join(map(str, self.cores[3:])), self.args.k6, "prime"],
+                                 env=env, timeout=90))
+        if result["completed"] != SEED_ROWS * len(origins) or result["failed"] != 0:
+            raise RuntimeError("Deterministic cache priming did not complete")
+        file_json(out / "prime.json", result)
+        return result
+
+    def drained_warmup(self, database, origins, minimum, maximum):
+        # No arbitrary nine-second hold: verify app queues and collector receipts directly.
         started = time.monotonic()
-        values = [{"seconds": 0, "hits": self.hits(database)}]
-        while time.monotonic() - started < 40:
-            time.sleep(3)
-            values.append({"seconds": round(time.monotonic() - started, 3), "hits": self.hits(database)})
-            if len(values) >= 4 and len({row["hits"] for row in values[-4:]}) == 1:
+        values = []
+        while True:
+            collector = self.collector_stats()
+            probes = [call(["curl", "--noproxy", "*", "-fsS", "--max-time", "3", origin + "/metrics"],
+                           check=False) for origin in origins]
+            def summed(metric):
+                points = [float(value) for prom in probes
+                          for value in re.findall(r"^" + metric + r"(?:\{[^\n]*\})? ([\d.eE+-]+)$", prom, re.M)]
+                return sum(points) if len(points) == len(origins) else None
+            pending, flight, sent, dropped, unconfirmed = [summed(m) for m in (
+                "hit_count_pending", "hit_count_in_flight", "hit_count_sent_total",
+                "hit_count_dropped_total", "hit_count_unconfirmed_total")]
+            values.append(dict(seconds=round(time.monotonic()-started, 3), hits=collector["total"],
+                               pending=pending, in_flight=flight, sent=sent, dropped=dropped, unconfirmed=unconfirmed))
+            if (pending == flight == dropped == unconfirmed == collector["dropped"] == 0
+                    and sent == collector["total"] and minimum <= sent <= maximum):
                 return values, True
-        return values, False
+            if time.monotonic() - started >= 12:
+                return values, False
+            time.sleep(.5)
 
     def phase(self, out, phase, seconds, seed, redirects, creates, origins, database=None):
         generator = self.cores[3:]
@@ -360,8 +386,11 @@ FROM "Url";""")
             self.psql("bench", f"CREATE DATABASE {database} TEMPLATE study_template")
             self.start_collector()
             origins = self.start_apps(database)
+            prime = self.prime(out, origins) if self.args.prime_cache else {"completed": 0}
             pre = self.phase(out, "warmup", warmup, seed, warm_rate - warm_creates, warm_creates, origins)
-            warm_hits, baseline_stable = self.drained_warmup(database)
+            warm_min = prime["completed"] + pre["redirect"]["success"] + 2
+            warm_max = prime["completed"] + pre["redirect"]["completed"] + 2
+            warm_hits, baseline_stable = self.drained_warmup(database, origins, warm_min, warm_max)
             file_json(out / "warmup-hits.json", warm_hits)
             baseline = warm_hits[-1]["hits"]
             self.psql(database, "SELECT pg_stat_statements_reset()")
@@ -377,7 +406,7 @@ FROM "Url";""")
                 self.profile_signal(out, False)
             expected = baseline + measure["redirect"]["success"] + 2
             drained = []
-            for delay in (0, 2, 5, 10, 20, 40, 60):
+            for delay in (0, 1, 2, 3, 4, 5, 7, 10, 12):
                 time.sleep(max(0, ended + delay - time.monotonic()))
                 drained.append(dict(seconds=round(time.monotonic() - ended, 3), hits=self.hits(database)))
                 if drained[-1]["hits"] >= expected:
@@ -387,7 +416,7 @@ FROM "Url";""")
             file_json(out / "container-cpu.json", {name: {key: value - before[name].get(key, 0)
                                                           for key, value in stats.items()}
                                                    for name, stats in after.items()})
-            time.sleep(1)
+            time.sleep(.2)
             probes = [call(["curl", "--noproxy", "*", "-fsS", "--max-time", "4", origin + "/metrics"], check=False)
                       for origin in origins]
             for i, prom in enumerate(probes):
@@ -431,6 +460,7 @@ FROM pg_stat_statements ORDER BY total_exec_time DESC;""", csv=True)
             measure["shorten"]["completed"] == measure["shorten"]["offered"],
         ])
         result = dict(index=index, stage=stage, rps=rate, seed=seed, valid=valid, passed=passed,
+                      variant=self.args.variant, image=self.args.image, prime=prime,
                       warmup_seconds=warmup, warmup_rps=warm_rate, measure_seconds=seconds, warmup=pre, measure=measure,
                       db_stored=stored, hit_audit=audit, collector_stats=collector_stats, counter_metrics=metrics, counter_ok=counter_ok, container_states=states,
                       elapsed_sec=round(time.monotonic() - phase_begin, 2))
@@ -447,6 +477,7 @@ FROM pg_stat_statements ORDER BY total_exec_time DESC;""", csv=True)
             if name in after
         }
         summary = dict(index=index, stage=stage, rate=rate, valid=valid, passed=passed, cpu=cpu,
+                       variant=self.args.variant, prime=prime,
                        hit_audit=audit, collector_stats=collector_stats, counter_metrics=metrics, counter_ok=counter_ok, db_stored=stored, container_states=states, **measure)
         print("TRIAL " + json.dumps(summary, separators=(",", ":")), flush=True)
         return result
@@ -540,7 +571,11 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--image", required=True)
     parser.add_argument("--profile-mode", choices=("mixed", "shorten"))
-    parser.add_argument("--variant", default="baseline")
+    parser.add_argument("--variant", default="candidate")
+    parser.add_argument("--prime-cache", action="store_true")
+    parser.add_argument("--baseline-image")
+    parser.add_argument("--baseline-source")
+    parser.add_argument("--pair-order", choices=("ab", "ba"), default="ab")
     parser.add_argument("--allow-store-change", action="store_true")
     parser.add_argument("--app-cpu-limit", choices=("0.7", "1.0"), default="0.7")
     parser.add_argument("--db-cpu-limit", choices=("0.95", "0.35"), default="0.95")
@@ -578,7 +613,21 @@ def main():
     lab = Lab(args)
     try:
         lab.start()
-        if args.rate:
+        if args.baseline_image:
+            if not args.rate or not args.baseline_source:
+                raise ValueError("Paired study requires rate and baseline source")
+            candidate = args.image
+            variants = [("baseline", args.baseline_image), ("candidate", candidate)]
+            if args.pair_order == "ba":
+                variants.reverse()
+            seed = lab.design.randrange(2**32)
+            for variant, image in variants:
+                args.variant, args.image = variant, image
+                lab.trial(args.rate, "probe", seed)
+            result = {t["variant"]: {"pass": t["passed"], "valid": t["valid"], "index": t["index"]} for t in lab.trials}
+            file_json(lab.out / "result.json", result)
+            print("RESULT " + json.dumps(result, separators=(",", ":")), flush=True)
+        elif args.rate:
             lab.trial(args.rate, "probe")
         else:
             if args.verify_rates:

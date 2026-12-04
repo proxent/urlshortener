@@ -87,7 +87,65 @@ func main() {
 		fmt.Printf("capacity-go 2 (%s %s/%s)\n", runtime.Version(), runtime.GOOS, runtime.GOARCH)
 		return
 	}
+	if len(os.Args) == 2 && os.Args[1] == "prime" {
+		os.Exit(prime())
+	}
 	os.Exit(run())
+}
+
+// Prime every deterministic synthetic key on both replicas, inside the same private lab.
+func prime() int {
+	origins := strings.Split(os.Getenv("TARGET"), ",")
+	if len(origins) != 2 || origins[0] == origins[1] {
+		panic("two distinct isolated lab origins required")
+	}
+	for _, origin := range origins {
+		if !localOrigin.MatchString(origin) {
+			panic("priming must stay on the isolated lab bridge or loopback")
+		}
+	}
+	codes := loadCodes()
+	transport := &http.Transport{MaxIdleConns: 64, MaxIdleConnsPerHost: 16}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Transport: transport, Timeout: 10 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	type result struct { count, failed int }
+	results := make(chan result, 2)
+	begin := time.Now()
+	for _, origin := range origins {
+		go func(origin string) {
+			ch := make(chan string, 64)
+			var wg sync.WaitGroup
+			parts := make(chan result, 16)
+			for i:=0; i<16; i++ {
+				wg.Add(1)
+				go func(){
+					defer wg.Done()
+					part:=result{}
+					for code := range ch {
+						resp, err := client.Get(origin+"/r/"+code)
+						if err != nil { part.failed++; continue }
+						_, err = io.Copy(io.Discard, resp.Body)
+						resp.Body.Close()
+						if err != nil || resp.StatusCode != http.StatusFound || resp.Header.Get("Location") != marker+code {
+							part.failed++
+						} else { part.count++ }
+					}
+					parts<-part
+				}()
+			}
+			for _, code := range codes { ch <- code }
+			close(ch); wg.Wait(); close(parts)
+			total:=result{}
+			for p:=range parts { total.count+=p.count; total.failed+=p.failed }
+			results<-total
+		}(origin)
+	}
+	total:=result{}
+	for i:=0;i<2;i++ { r:=<-results; total.count+=r.count;total.failed+=r.failed }
+	fmt.Printf("{\"completed\":%d,\"failed\":%d,\"elapsed_seconds\":%.3f}\n", total.count, total.failed, time.Since(begin).Seconds())
+	if total.failed != 0 || total.count != 40000 { return 99 }
+	return 0
 }
 
 func run() int {

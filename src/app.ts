@@ -1,11 +1,12 @@
 import path from 'path';
+import type { RequestListener } from 'node:http';
 import express from 'express';
 import helmet from 'helmet';
 import { config } from './config';
 import { createRouter, type ShortenerStoreLike } from './routes';
 import { shortenRateLimiter } from './middleware/rateLimit';
 import { errorHandler } from './middleware/errorHandler';
-import { metricsHandler, prometheusMiddleware } from './metrics';
+import { metricsHandler, observeCachedRedirect, prometheusMiddleware } from './metrics';
 
 export interface AppStoreLike extends ShortenerStoreLike {
   checkReadiness(): Promise<void>;
@@ -55,4 +56,39 @@ export const createApp = ({ store }: AppDeps) => {
   app.use(errorHandler);
 
   return app;
+};
+
+// The generated eight-character codes have an intentionally narrow fast path.
+// All misses, alternate paths, methods and malformed/encoded codes still use Express.
+const generatedRedirectPath = /^\/r\/([A-Za-z0-9_-]{8})(?:\?.*)?$/;
+
+export const createHttpHandler = ({ store }: AppDeps): RequestListener => {
+  const app = createApp({ store });
+  const lookup = store.resolveCachedRedirect?.bind(store);
+  if (!lookup) return app;
+  const security = helmet();
+  return (req, res) => {
+    if (req.method === 'GET' && req.url) {
+      const match = generatedRedirectPath.exec(req.url);
+      if (match) {
+        const target = lookup(match[1]);
+        if (target) {
+          // The very same Helmet defaults apply to the fast path as to Express.
+          security(req, res, (error) => {
+            if (error) {
+              res.statusCode = 500;
+              res.end();
+              return;
+            }
+            observeCachedRedirect(res);
+            res.statusCode = 302;
+            res.setHeader('Location', target.location);
+            res.end();
+          });
+          return;
+        }
+      }
+    }
+    app(req, res);
+  };
 };

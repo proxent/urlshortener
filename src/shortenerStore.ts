@@ -1,7 +1,11 @@
 // src/shortenerStore.ts
 import { Prisma } from '@prisma/client';
 import { nanoid } from 'nanoid';
-import { observeStoreOperation, observeUniqueCodeAttempts } from './metrics';
+import {
+  observeStoreOperation,
+  observeStoreOperationSync,
+  observeUniqueCodeAttempts,
+} from './metrics';
 import { prisma } from './prisma';
 import type { RedirectTarget } from './routes';
 
@@ -59,18 +63,18 @@ export class PrismaShortenerStore {
 
       while (true) {
         attempts += 1;
-        const code = await this.generateUniqueCode();
+        const code = this.generateUniqueCode();
 
         try {
-          const link = await this.client.url.create({
-            data: {
-              originalUrl,
-              code,
-            },
-          });
+          const link = await observeStoreOperation('insertUrl', () =>
+            this.client.url.create({
+              data: { originalUrl, code },
+              select: { id: true, createdAt: true, hitCount: true },
+            }),
+          );
 
           observeUniqueCodeAttempts(attempts);
-          return link;
+          return { ...link, originalUrl, code };
         } catch (error) {
           if (this.isUniqueCodeConflict(error)) {
             continue;
@@ -82,10 +86,8 @@ export class PrismaShortenerStore {
     });
   }
 
-  private async generateUniqueCode(): Promise<string> {
-    return observeStoreOperation('generateUniqueCode', async () => {
-      return this.generateCode();
-    });
+  private generateUniqueCode(): string {
+    return observeStoreOperationSync('generateUniqueCode', this.generateCode);
   }
 
   private isUniqueCodeConflict(error: unknown): boolean {
@@ -93,8 +95,7 @@ export class PrismaShortenerStore {
       typeof error === 'object' && error !== null ? (error as { code?: unknown }) : null;
 
     return (
-      (error instanceof Prisma.PrismaClientKnownRequestError &&
-        error.code === 'P2002') ||
+      (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') ||
       errorWithCode?.code === 'P2002'
     );
   }
@@ -161,7 +162,7 @@ export class PrismaShortenerStore {
     const flushPromise = observeStoreOperation('flushPendingHits', async () => {
       const deltas = JSON.stringify(Object.fromEntries(batch));
       // Lock shared rows in primary-key order across all app replicas.
-      await this.client.$executeRaw `
+      await this.client.$executeRaw`
         WITH locked AS MATERIALIZED (
           SELECT id FROM "Url"
           WHERE code = ANY (ARRAY(SELECT jsonb_object_keys(${deltas}::jsonb)))

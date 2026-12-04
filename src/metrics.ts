@@ -1,4 +1,6 @@
 import type { Request, RequestHandler } from 'express';
+import type { ServerResponse } from 'node:http';
+import { performance } from 'node:perf_hooks';
 import { Counter, Gauge, Histogram, Registry, collectDefaultMetrics } from 'prom-client';
 import type { HitBatcher } from './hitBatcher';
 
@@ -79,6 +81,16 @@ export const prometheusMiddleware: RequestHandler = (req, res, next) => {
   next();
 };
 
+const cachedRedirectLabels = { method: 'GET', route: '/r/:code', status_code: '302' } as const;
+
+export const observeCachedRedirect = (res: ServerResponse): void => {
+  const start = performance.now();
+  res.once('finish', () => {
+    httpRequestsTotal.inc(cachedRedirectLabels);
+    httpRequestDuration.observe(cachedRedirectLabels, (performance.now() - start) / 1000);
+  });
+};
+
 export const metricsHandler: RequestHandler = async (_req, res, next) => {
   try {
     res.setHeader('Content-Type', metricsRegistry.contentType);
@@ -104,6 +116,22 @@ export const observeStoreOperation = async <T>(
     const labels = { operation, status: 'error' } as const;
     storeOperationTotal.inc(labels);
     endTimer(labels);
+    throw error;
+  }
+};
+
+export const observeStoreOperationSync = <T>(operation: string, fn: () => T): T => {
+  const start = performance.now();
+  try {
+    const result = fn();
+    const labels = { operation, status: 'success' } as const;
+    storeOperationTotal.inc(labels);
+    storeOperationDuration.observe(labels, (performance.now() - start) / 1000);
+    return result;
+  } catch (error) {
+    const labels = { operation, status: 'error' } as const;
+    storeOperationTotal.inc(labels);
+    storeOperationDuration.observe(labels, (performance.now() - start) / 1000);
     throw error;
   }
 };

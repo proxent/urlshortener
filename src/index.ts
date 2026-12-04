@@ -1,4 +1,5 @@
-import { createApp } from './app';
+import { createServer } from 'node:http';
+import { createHttpHandler } from './app';
 import { CachedShortenerStore } from './cachedShortenerStore';
 import { shortenerStore } from './shortenerStore';
 import { config } from './config';
@@ -18,11 +19,11 @@ if (batcher) {
   batcher.start();
 }
 
-const app = createApp({
+const handler = createHttpHandler({
   store: new CachedShortenerStore(shortenerStore, config.REDIRECT_CACHE_MAX_ENTRIES, batcher),
 });
 
-const server = app.listen(config.PORT, () => {
+const server = createServer(handler).listen(config.PORT, () => {
   console.log(`🚀 Server running on ${config.BASE_URL || `http://localhost:${config.PORT}`}`);
 });
 

@@ -1,6 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createApp, type AppStoreLike } from '../src/app';
+import { createApp, createHttpHandler, type AppStoreLike } from '../src/app';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
+import { CachedShortenerStore } from '../src/cachedShortenerStore';
+import { HitBatcher } from '../src/hitBatcher';
 import type { RedirectTarget, ShortLink } from '../src/routes';
 
 class TestStore implements AppStoreLike {
@@ -160,4 +164,51 @@ test('GET /metrics exposes Prometheus metrics', async () => {
   assert.match(response.headers['content-type'], /text\/plain/);
   assert.match(response.bodyText ?? '', /process_cpu_user_seconds_total/);
   assert.match(response.bodyText ?? '', /# TYPE http_request_duration_seconds histogram/);
+});
+
+test('native cached redirects keep Express encoding, Helmet headers, metrics and fallbacks', async () => {
+  const code = 'Abcd_123';
+  const originalUrl = 'https://example.com/한글?x=one two&y=%2F';
+  const backing = new TestStore(true);
+  backing.findRedirectTargetByCode = async (value) => value === code ? { code, originalUrl } : null;
+  const batcher = new HitBatcher(async (batch) => ({ accepted: batch.reduce((n, [, count]) => n + count, 0), dropped: 0 }), 100, 5000);
+  const store = new CachedShortenerStore(backing, 100, batcher);
+  await store.findRedirectTargetByCode(code);
+  const classic = createServer(createApp({ store })).listen(0, '127.0.0.1');
+  const fast = createServer(createHttpHandler({ store })).listen(0, '127.0.0.1');
+  try {
+    await Promise.all([once(classic, 'listening'), once(fast, 'listening')]);
+    const origin = (server: typeof fast) => {
+      const address = server.address();
+      assert.ok(address && typeof address !== 'string');
+      return `http://127.0.0.1:${address.port}`;
+    };
+    const old = await fetch(`${origin(classic)}/r/${code}`, { redirect: 'manual' });
+    const hot = await fetch(`${origin(fast)}/r/${code}`, { redirect: 'manual' });
+    assert.equal(hot.status, 302);
+    assert.equal(hot.headers.get('location'), old.headers.get('location'));
+    assert.equal(await hot.text(), '');
+    for (const [name, value] of old.headers) {
+      if (name === 'date' || name === 'connection' || name === 'keep-alive') continue;
+      assert.equal(hot.headers.get(name), value, `Header ${name}`);
+    }
+    for (const suffix of [`${code}?a=1`, `${code}/`, '%41bcd_123']) {
+      const response = await fetch(`${origin(fast)}/r/${suffix}`, { redirect: 'manual' });
+      assert.equal(response.status, 302);
+      assert.equal(response.headers.get('location'), old.headers.get('location'));
+    }
+    const head = await fetch(`${origin(fast)}/r/${code}`, { method: 'HEAD', redirect: 'manual' });
+    assert.equal(head.status, 302);
+    assert.equal((await fetch(`${origin(fast)}/r/12345678`, { redirect: 'manual' })).status, 404);
+    const bad = await fetch(`${origin(fast)}/shorten`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ url: 'not-a-url' }) });
+    assert.equal(bad.status, 400);
+    assert.ok(bad.headers.get('ratelimit-limit'));
+    assert.equal(batcher.stats.pending, 6);
+    const metrics = await (await fetch(`${origin(fast)}/metrics`)).text();
+    assert.match(metrics, /http_requests_total\{method="GET",route="\/r\/:code",status_code="302"[^\n]*\} 5(?:\n|$)/);
+  } finally {
+    classic.closeAllConnections();
+    fast.closeAllConnections();
+    await Promise.all([new Promise<void>(resolve => classic.close(() => resolve())), new Promise<void>(resolve => fast.close(() => resolve()))]);
+  }
 });

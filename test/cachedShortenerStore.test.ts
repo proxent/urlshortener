@@ -118,3 +118,15 @@ test('counted redirect is synchronous on cache hits and survives cache eviction 
   assert.deepEqual(batches, [[['code1', 3], ['code2', 1]]]);
   assert.equal((await backing.findByCode('code1'))?.hitCount, 0);
 });
+
+test('concurrent misses coalesce the database query without losing individual counts', async () => {
+  const backing = new CountingStore(new Map([['Abcd_123', buildLink('Abcd_123')]]));
+  const batcher = new HitBatcher(async (batch) => ({ accepted: batch.reduce((n, [, count]) => n + count, 0), dropped: 0 }), 100, 5000);
+  const store = new CachedShortenerStore(backing, 100, batcher);
+  const results = await Promise.all(Array.from({ length: 20 }, () => store.resolveRedirect?.('Abcd_123')));
+  assert.ok(results.every((target) => target?.code === 'Abcd_123'));
+  assert.equal(backing.findCalls, 1);
+  assert.equal(batcher.stats.pending, 20);
+  await batcher.flush();
+  assert.equal(batcher.stats.sent, 20);
+});

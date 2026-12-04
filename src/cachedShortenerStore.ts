@@ -1,16 +1,19 @@
+import encodeUrl from 'encodeurl';
 import type { AppStoreLike } from './app';
-import type { RedirectTarget, ShortLink } from './routes';
+import type { CachedRedirectTarget, RedirectTarget, ShortLink } from './routes';
 import type { HitBatcher, HitCounterEntry } from './hitBatcher';
 
 interface CachedTarget extends HitCounterEntry {
-  target: RedirectTarget;
+  target: CachedRedirectTarget;
 }
 
 export class CachedShortenerStore implements AppStoreLike {
   private readonly redirectCache = new Map<string, CachedTarget>();
+  private readonly pendingLookups = new Map<string, Promise<CachedTarget | null>>();
   readonly resolveRedirect?: (
     code: string,
   ) => RedirectTarget | null | Promise<RedirectTarget | null>;
+  readonly resolveCachedRedirect?: (code: string) => CachedRedirectTarget | undefined;
 
   constructor(
     private readonly store: AppStoreLike,
@@ -18,6 +21,12 @@ export class CachedShortenerStore implements AppStoreLike {
     batcher?: HitBatcher,
   ) {
     if (batcher) {
+      this.resolveCachedRedirect = (code) => {
+        const cached = this.findCached(code);
+        if (!cached) return undefined;
+        batcher.record(cached);
+        return cached.target;
+      };
       this.resolveRedirect = (code) => {
         const cached = this.findCached(code);
         if (cached) {
@@ -58,8 +67,18 @@ export class CachedShortenerStore implements AppStoreLike {
   }
 
   private async loadRedirectTarget(code: string): Promise<CachedTarget | null> {
-    const redirectTarget = await this.store.findRedirectTargetByCode(code);
-    return redirectTarget ? this.cacheRedirectTarget(redirectTarget) : null;
+    const pending = this.pendingLookups.get(code);
+    if (pending) return pending;
+    const lookup = this.store
+      .findRedirectTargetByCode(code)
+      .then((target) => (target ? this.cacheRedirectTarget(target) : null));
+    if (this.pendingLookups.size >= this.maxEntries) return lookup;
+    this.pendingLookups.set(code, lookup);
+    try {
+      return await lookup;
+    } finally {
+      this.pendingLookups.delete(code);
+    }
   }
 
   async findByCode(code: string): Promise<ShortLink | null> {
@@ -82,10 +101,17 @@ export class CachedShortenerStore implements AppStoreLike {
   private cacheRedirectTarget(target: RedirectTarget): CachedTarget {
     const entry = this.redirectCache.get(target.code) ?? {
       code: target.code,
-      target: { code: target.code, originalUrl: target.originalUrl },
+      target: {
+        code: target.code,
+        originalUrl: target.originalUrl,
+        location: encodeUrl(target.originalUrl),
+      },
       pendingHits: 0,
     };
-    entry.target.originalUrl = target.originalUrl;
+    if (entry.target.originalUrl !== target.originalUrl) {
+      entry.target.originalUrl = target.originalUrl;
+      entry.target.location = encodeUrl(target.originalUrl);
+    }
     this.redirectCache.delete(target.code);
     this.redirectCache.set(target.code, entry);
 

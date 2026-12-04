@@ -17,14 +17,15 @@ test('create retries when generated code collides on unique constraint', async (
   const fakePrisma = {
     $queryRaw: async () => 1,
     url: {
-      create: async ({ data }: { data: { originalUrl: string; code: string } }) => {
+      create: async ({ data, select }: { data: { originalUrl: string; code: string }; select: Record<string, boolean> }) => {
+        assert.deepEqual(select, { id: true, createdAt: true, hitCount: true });
         createdCodes.push(data.code);
 
         if (data.code === 'firsttry') {
           throw { code: 'P2002' };
         }
 
-        return { ...fakeLink, code: data.code, originalUrl: data.originalUrl };
+        return { id: fakeLink.id, createdAt: fakeLink.createdAt, hitCount: fakeLink.hitCount };
       },
       findUnique: async () => null,
       update: async () => undefined,
@@ -42,6 +43,7 @@ test('create retries when generated code collides on unique constraint', async (
   const link = await store.create('https://example.com/docs');
 
   assert.equal(link.code, 'secondtry');
+  assert.equal(link.originalUrl, 'https://example.com/docs');
   assert.deepEqual(createdCodes, ['firsttry', 'secondtry']);
 });
 

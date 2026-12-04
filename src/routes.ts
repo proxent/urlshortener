@@ -14,6 +14,10 @@ export interface RedirectTarget {
   originalUrl: string;
 }
 
+export interface CachedRedirectTarget extends RedirectTarget {
+  location: string;
+}
+
 export interface ShortenerStoreLike {
   create(originalUrl: string): Promise<ShortLink>;
   findRedirectTargetByCode(code: string): Promise<RedirectTarget | null>;
@@ -21,6 +25,7 @@ export interface ShortenerStoreLike {
   incrementHit(code: string): Promise<void>;
   getAll(): Promise<ShortLink[]>;
   resolveRedirect?(code: string): RedirectTarget | null | Promise<RedirectTarget | null>;
+  resolveCachedRedirect?(code: string): CachedRedirectTarget | undefined;
 }
 
 export interface RouterDeps {
