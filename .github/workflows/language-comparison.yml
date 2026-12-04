@@ -1,4 +1,4 @@
-name: ARM64 language SLO capacity boundary (two-core driver, isolated)
+name: ARM64 language SLO capacity boundary (stable driver confirmation, isolated)
 on:
   push:
     branches:
@@ -12,48 +12,13 @@ env:
   RUST_IMAGE: local/language-rust:study
   DB_IMAGE: postgres@sha256:83abe4d94e4c5087eb7c3d2663ca876a9e6023746e5be468fda1d6e7152b4054
   DRIVER_IMAGE: golang@sha256:f6751d823c26342f9506c03797d2527668d095b0a15f1862cddb4d927a7a4ced
-  GOGC: '400'
-  GOMEMLIMIT: '1536MiB'
+  GOGC: 'off'
+  GOMEMLIMIT: '3072MiB'
+  GODEBUG: 'gctrace=1'
 jobs:
-  discover:
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        variant: [node, go, rust]
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@v4
-        with:
-          name: language-arm64-images
-          path: /tmp/language-images
-          run-id: 47278677593
-          github-token: ${{ github.token }}
-      - name: Load exact previous images and build driver
-        run: |
-          gzip -dc /tmp/language-images/images.tar.gz | docker load
-          docker pull --platform linux/arm64 "$DB_IMAGE" &
-          docker pull --platform linux/arm64 "$DRIVER_IMAGE" &
-          wait
-          docker run --rm --network none -e CGO_ENABLED=0 -v "$PWD/capacity-study:/lab" -w /lab "$DRIVER_IMAGE" go build -trimpath -o boundary-client capacity-boundary-client.go
-      - name: Bounded discovery at 1000 RPS resolution
-        run: |
-          ulimit -n 65535
-          python3 capacity-study/language-boundary.py --mode discover --variant '${{ matrix.variant }}' \
-            --source '${{ github.sha }}' --driver "$PWD/capacity-study/boundary-client" --out /tmp/boundary-discovery
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: shared-boundary-discovery-${{ matrix.variant }}
-          path: /tmp/boundary-discovery
-          retention-days: 14
   confirm:
-    needs: discover
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 14
+    timeout-minutes: 18
     strategy:
       fail-fast: false
       matrix:
@@ -76,18 +41,14 @@ jobs:
           docker pull --platform linux/arm64 "$DRIVER_IMAGE" &
           wait
           docker run --rm --network none -e CGO_ENABLED=0 -v "$PWD/capacity-study:/lab" -w /lab "$DRIVER_IMAGE" go build -trimpath -o boundary-client capacity-boundary-client.go
-      - uses: actions/download-artifact@v4
-        with:
-          name: shared-boundary-discovery-${{ matrix.variant }}
-          path: /tmp/boundary-input
-      - name: Independent confirmation at adjacent grid points
+      - name: Independent confirmation with reduced generator GC jitter
         run: |
           ulimit -n 65535
-          python3 capacity-study/language-boundary.py --mode confirm --variant '${{ matrix.variant }}' --repeat '${{ matrix.repeat }}' \
-            --source '${{ github.sha }}' --driver "$PWD/capacity-study/boundary-client" --discovery /tmp/boundary-input/result.json --out /tmp/boundary-confirmation
+          python3 capacity-study/language-boundary.py --mode fixed --variant '${{ matrix.variant }}' --repeat '${{ matrix.repeat }}' \
+            --source '${{ github.sha }}' --driver "$PWD/capacity-study/boundary-client" --out /tmp/boundary-confirmation
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: shared-boundary-confirm-${{ matrix.variant }}-${{ matrix.repeat }}
+          name: stable-boundary-confirm-${{ matrix.variant }}-${{ matrix.repeat }}
           path: /tmp/boundary-confirmation
           retention-days: 14

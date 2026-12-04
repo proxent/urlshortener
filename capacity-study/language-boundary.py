@@ -18,7 +18,7 @@ COARSE={"node":[10000,16000,18000,20000,26000,34000,44000,56000,72000],
         "rust":[10000,24000,36000,48000,60000,72000]}
 GRID=1000
 p=argparse.ArgumentParser()
-p.add_argument("--mode",choices=("discover","confirm"),required=True)
+p.add_argument("--mode",choices=("discover","confirm","fixed"),required=True)
 p.add_argument("--variant",choices=tuple(COARSE),required=True)
 p.add_argument("--out",type=Path,required=True)
 p.add_argument("--discovery",type=Path)
@@ -64,6 +64,8 @@ try:
     meta["driver_sha256"]=hashlib.sha256(Path(c.driver).read_bytes()).hexdigest()
     meta["boundary_harness_sha256"]=hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
     meta["mode"]=c.mode
+    meta["driver_go_gc"]=os.environ.get("GOGC")
+    meta["driver_go_mem_limit"]=os.environ.get("GOMEMLIMIT")
     meta["driver_shared_db_core"]=a.shared_driver
     meta["driver_cores"]=l.cores[3:]
     meta["service_cores"]=l.cores[:3]
@@ -100,6 +102,14 @@ try:
                 else:upper=r
         save(dict(variant=c.variant,mode=c.mode,model=model,grid=GRID,pass_rps=low,
                   adjacent_rps=upper,adjacent_type=evidence.get(upper),tested=evidence))
+    elif c.mode=="fixed":
+        rates={"node":[16000,17000,18000],"go":[38000,40000,42000,44000],"rust":[42000,46000,50000,54000,58000,62000]}[c.variant]
+        order=[rates[(i+c.repeat)%len(rates)] for i in range(len(rates))]
+        seed=[1456195803,2855422261,187673531][c.repeat]
+        evidence={}
+        for r in order:
+            evidence[r]=outcome(run(r,"confirm",seed))
+        save(dict(variant=c.variant,mode=c.mode,repeat=c.repeat,model=model,seed=seed,order=order,tested=evidence))
     else:
         if not c.discovery:raise ValueError("Required discovery artifact")
         d=json.loads(c.discovery.read_text())
