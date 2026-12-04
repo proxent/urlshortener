@@ -1,4 +1,4 @@
-name: ARM64 language SLO capacity boundary (stable driver confirmation, isolated)
+name: ARM64 language SLO capacity boundary (Node lower-neighbor confirmation, isolated)
 on:
   push:
     branches:
@@ -22,7 +22,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [node, go, rust]
+        variant: [node]
         repeat: [0, 1, 2]
     steps:
       - uses: actions/checkout@v4
@@ -49,6 +49,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: stable-boundary-confirm-${{ matrix.variant }}-${{ matrix.repeat }}
+          name: stable-boundary-confirm-${{ matrix.variant }}-lower-${{ matrix.repeat }}
           path: /tmp/boundary-confirmation
           retention-days: 14
