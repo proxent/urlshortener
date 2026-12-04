@@ -1,4 +1,4 @@
-name: Isolated load generator calibration (no app or DB)
+name: Isolated single-core generator cadence calibration
 on:
   push:
     branches:
@@ -7,8 +7,6 @@ permissions:
   contents: read
 env:
   DRIVER_IMAGE: golang@sha256:f6751d823c26342f9506c03797d2527668d095b0a15f1862cddb4d927a7a4ced
-  GOGC: 'off'
-  GOMEMLIMIT: '3072MiB'
 jobs:
   calibrate:
     runs-on: ubuntu-24.04-arm
@@ -16,15 +14,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - {client: go, cores: 1, repeat: 0}
-          - {client: go, cores: 2, repeat: 0}
-          - {client: native, cores: 1, repeat: 0}
-          - {client: native, cores: 1, repeat: 1}
-          - {client: native, cores: 1, repeat: 2}
-          - {client: native, cores: 2, repeat: 0}
-          - {client: native, cores: 2, repeat: 1}
-          - {client: native, cores: 2, repeat: 2}
+        tick: [100, 200]
+        repeat: [0, 1, 2]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -35,20 +26,17 @@ jobs:
           cd capacity-study
           g++ -std=c++20 -O3 -pthread native-calibration-client.cpp -o native-client -lz
           g++ -std=c++20 -O3 -pthread -static native-fixture.cpp -o native-fixture
-          docker run --rm --network none -e CGO_ENABLED=0 -v "$PWD:/lab" -w /lab "$DRIVER_IMAGE" go build -trimpath -o boundary-client capacity-boundary-client.go
-      - name: Calibrate generator separately against fast synthetic fixture
+      - name: Calibrate fixed-cadence scheduler on one dedicated core
+        env:
+          GENERATOR_TICK_US: ${{ matrix.tick }}
         run: |
           ulimit -n 65535
-          case '${{ matrix.client }}' in
-            go) driver="$PWD/capacity-study/boundary-client";;
-            native) driver="$PWD/capacity-study/native-client";;
-          esac
-          python3 capacity-study/calibrate-generator.py --client '${{ matrix.client }}' --cores '${{ matrix.cores }}' \
-            --repeat '${{ matrix.repeat }}' --source '${{ github.sha }}' --driver "$driver" --fixture "$PWD/capacity-study/native-fixture" \
+          python3 capacity-study/calibrate-generator.py --client native --cores 1 \
+            --repeat '${{ matrix.repeat }}' --source '${{ github.sha }}' --driver "$PWD/capacity-study/native-client" --fixture "$PWD/capacity-study/native-fixture" \
             --out /tmp/calibration
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: generator-calibration-${{ matrix.client }}-${{ matrix.cores }}-${{ matrix.repeat }}
+          name: generator-calibration-tick${{ matrix.tick }}-native-1-${{ matrix.repeat }}
           path: /tmp/calibration
           retention-days: 14

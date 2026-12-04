@@ -24,7 +24,7 @@ assert len(physical)==4 and len(set(physical))==4
 # Both fixture CPUs are independent from all client CPUs. There is no DB.
 lab.cores=physical[:3]+(physical[2:] if c.cores==2 else [physical[3]])
 meta=dict(stage="fixture-calibration",source=c.source,platform=m.call(["uname","-sm"]),cpu=m.call(["lscpu","-J"]),
-          client=c.client,client_version=m.call([c.driver,"version"]),client_cores=lab.cores[3:],
+          generator_tick_us=int(os.environ.get("GENERATOR_TICK_US","0")),client=c.client,client_version=m.call([c.driver,"version"]),client_cores=lab.cores[3:],
           fixture_cores=physical[:2],fixture_cpu_limit_each=1.0,fixture_memory_each="768m",
           fixture_sha256=hashlib.sha256(c.fixture.read_bytes()).hexdigest(),
           driver_sha256=hashlib.sha256(Path(c.driver).read_bytes()).hexdigest(),

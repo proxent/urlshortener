@@ -59,7 +59,7 @@ struct Failure{uint64_t connect=0,write=0,read=0,framing=0,wrong=0,timeout=0,poo
 struct Context{
   array<Origin,2> origins;
   Scenario get,post;
-  uint32_t seed,salt;string phase;
+  uint32_t seed,salt;string phase;uint64_t tick_ns=0;
   atomic<uint64_t> start{0};atomic<int> ready{0},fatal{0};
   Context(string a,string b,int g,int p,int sec,uint32_t s,string ph)
     :origins{Origin(a),Origin(b)},get("redirect",g,sec,100,250),post("shorten",p,sec,300,800),seed(s),salt(ph=="warmup"?0x66756a3b:0),phase(move(ph)) {}
@@ -237,7 +237,21 @@ struct Worker{
     uint64_t start=c.start.load(),gi=shard,pi=shard,sweep=start+NS/10;
     auto target=[&](const Scenario&s,uint64_t i){return i<s.data.size()?start+i*NS/s.rate:UINT64_MAX;};
     array<epoll_event,512> events;
+    uint64_t next_tick=start;
     while(gi<c.get.data.size()||pi<c.post.data.size()||active){
+      if(c.tick_ns){
+        // Fixed dispatch/read cadence reduces per-arrival timer and poll overhead.
+        // Planned timestamps remain unchanged; all dispatch lag and receive delay
+        // are included in scheduled latency. This mode is separately calibrated.
+        if(now_ns()<next_tick) this_thread::sleep_until(steady_clock::time_point(nanoseconds(next_tick)));
+        for(int batch=0;batch<4;batch++){
+          int n=epoll_wait(ep,events.data(),events.size(),0);
+          if(n<0&&errno!=EINTR)throw runtime_error("cadence poll");
+          for(int i=0;i<n;i++)event(events[i]);
+          recycle();
+          if(n<int(events.size()))break;
+        }
+      }
       uint64_t now=now_ns(),next;
       for(int batch=0;batch<256;batch++){
         auto g=target(c.get,gi),p=target(c.post,pi);next=min(g,p);if(next>now)break;
@@ -250,6 +264,12 @@ struct Worker{
       }
       next=min({target(c.get,gi),target(c.post,pi),sweep});
       if(gi>=c.get.data.size()&&pi>=c.post.data.size()&&!active)break;
+      if(c.tick_ns){
+        uint64_t current=now_ns();
+        next_tick=target(c.get,gi)<=current||target(c.post,pi)<=current?current:
+          start+((current-start)/c.tick_ns+1)*c.tick_ns;
+        continue;
+      }
       now=now_ns();uint64_t wait=next>now?min(next-now,NS/10):0;
       timespec tm{time_t(wait/NS),long(wait%NS)};
       int count=epoll_pwait2(ep,events.data(),events.size(),&tm,nullptr);
@@ -263,7 +283,7 @@ struct Worker{
 static double quant(vector<uint64_t>& ordered,double p){if(ordered.empty())return 1e9;double z=(ordered.size()-1)*p;size_t i=size_t(z);double v=ordered[i];if(i+1<ordered.size())v+=(ordered[i+1]-v)*(z-i);return v/1000;}
 int main(int argc,char**argv){
   try{
-    if(argc==2&&string(argv[1])=="version"){cout<<"capacity-native-epoll 1 (private bridge only)\n";return 0;}
+    if(argc==2&&string(argv[1])=="version"){cout<<"capacity-native-epoll 2 (private bridge only)\n";return 0;}
     if(argc<2||string(argv[1])!="run")throw runtime_error("Only run/version; calibration client");
     string out;for(int i=2;i+1<argc;i++)if(string(argv[i])=="--summary-export")out=argv[i+1];if(out.empty())throw runtime_error("summary export required");
     auto targets=env("TARGET");auto comma=targets.find(',');if(comma==string::npos||targets.find(',',comma+1)!=string::npos)throw runtime_error("two origins only");
@@ -273,6 +293,10 @@ int main(int argc,char**argv){
     int sec=number("BENCHMARK_SECONDS",1,90),g=number("REDIRECT_RPS",1,100000),p=number("SHORTEN_RPS",1,5000);
     if(g+p>100000||p!=int(double(g+p)*.02+.5))throw runtime_error("fixed 98/2 synthetic traffic and safety cap");
     auto seed=number("BENCHMARK_SEED",0,UINT32_MAX);Context c(a,b,g,p,sec,seed,phase);
+    if(getenv("GENERATOR_TICK_US")){
+      auto tick=number("GENERATOR_TICK_US",0,200);if(tick!=0&&tick!=100&&tick!=200)throw runtime_error("tick must be 0, 100 or 200 microseconds");
+      c.tick_ns=tick*1000;
+    }
     cpu_set_t set;CPU_ZERO(&set);if(sched_getaffinity(0,sizeof(set),&set)!=0)throw runtime_error("affinity");
     vector<int> cpus;for(int i=0;i<CPU_SETSIZE;i++)if(CPU_ISSET(i,&set))cpus.push_back(i);if(cpus.empty()||cpus.size()>2)throw runtime_error("requires one or two dedicated client cores");
     vector<unique_ptr<Worker>> workers;vector<thread> threads;
