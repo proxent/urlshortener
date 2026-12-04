@@ -1,54 +1,54 @@
-name: ARM64 language SLO capacity boundary (invalid-retry bottleneck confirmation, isolated)
+name: Isolated load generator calibration (no app or DB)
 on:
   push:
     branches:
       - codex/language-comparison-20261204
 permissions:
   contents: read
-  actions: read
 env:
-  NODE_IMAGE: local/language-node:3a9e9aaf
-  GO_APP_IMAGE: local/language-go:study
-  RUST_IMAGE: local/language-rust:study
-  DB_IMAGE: postgres@sha256:83abe4d94e4c5087eb7c3d2663ca876a9e6023746e5be468fda1d6e7152b4054
   DRIVER_IMAGE: golang@sha256:f6751d823c26342f9506c03797d2527668d095b0a15f1862cddb4d927a7a4ced
   GOGC: 'off'
   GOMEMLIMIT: '3072MiB'
-  GODEBUG: 'gctrace=1'
 jobs:
-  confirm:
+  calibrate:
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 24
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        variant: [go, rust]
-        repeat: [0, 1, 2]
+        include:
+          - {client: go, cores: 1, repeat: 0}
+          - {client: go, cores: 2, repeat: 0}
+          - {client: native, cores: 1, repeat: 0}
+          - {client: native, cores: 1, repeat: 1}
+          - {client: native, cores: 1, repeat: 2}
+          - {client: native, cores: 2, repeat: 0}
+          - {client: native, cores: 2, repeat: 1}
+          - {client: native, cores: 2, repeat: 2}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4
-        with:
-          name: language-arm64-images
-          path: /tmp/language-images
-          run-id: 47278677593
-          github-token: ${{ github.token }}
-      - name: Load exact previous images and build driver
+      - name: Compile internal-only fixture and calibration client
         run: |
-          gzip -dc /tmp/language-images/images.tar.gz | docker load
-          docker pull --platform linux/arm64 "$DB_IMAGE" &
-          docker pull --platform linux/arm64 "$DRIVER_IMAGE" &
-          wait
-          docker run --rm --network none -e CGO_ENABLED=0 -v "$PWD/capacity-study:/lab" -w /lab "$DRIVER_IMAGE" go build -trimpath -o boundary-client capacity-boundary-client.go
-      - name: Independent confirmation with reduced generator GC jitter
+          docker pull --platform linux/arm64 "$DRIVER_IMAGE"
+          cd capacity-study
+          g++ -std=c++20 -O3 -pthread native-calibration-client.cpp -o native-client -lz
+          g++ -std=c++20 -O3 -pthread -static native-fixture.cpp -o native-fixture
+          docker run --rm --network none -e CGO_ENABLED=0 -v "$PWD:/lab" -w /lab "$DRIVER_IMAGE" go build -trimpath -o boundary-client capacity-boundary-client.go
+      - name: Calibrate generator separately against fast synthetic fixture
         run: |
           ulimit -n 65535
-          python3 capacity-study/language-boundary.py --mode fixed --variant '${{ matrix.variant }}' --repeat '${{ matrix.repeat }}' \
-            --source '${{ github.sha }}' --driver "$PWD/capacity-study/boundary-client" --out /tmp/boundary-confirmation
+          case '${{ matrix.client }}' in
+            go) driver="$PWD/capacity-study/boundary-client";;
+            native) driver="$PWD/capacity-study/native-client";;
+          esac
+          python3 capacity-study/calibrate-generator.py --client '${{ matrix.client }}' --cores '${{ matrix.cores }}' \
+            --repeat '${{ matrix.repeat }}' --source '${{ github.sha }}' --driver "$driver" --fixture "$PWD/capacity-study/native-fixture" \
+            --out /tmp/calibration
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: stable-boundary-confirm-${{ matrix.variant }}-retry-${{ matrix.repeat }}
-          path: /tmp/boundary-confirmation
+          name: generator-calibration-${{ matrix.client }}-${{ matrix.cores }}-${{ matrix.repeat }}
+          path: /tmp/calibration
           retention-days: 14
