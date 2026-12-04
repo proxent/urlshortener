@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { CachedShortenerStore } from '../src/cachedShortenerStore';
+import { HitBatcher, type HitDelta } from '../src/hitBatcher';
 import type { AppStoreLike } from '../src/app';
 import type { RedirectTarget, ShortLink } from '../src/routes';
 
@@ -97,4 +98,23 @@ test('cache evicts the oldest entry when max entries is exceeded', async () => {
   await store.findRedirectTargetByCode('code1');
 
   assert.equal(backingStore.findCalls, 4);
+});
+
+test('counted redirect is synchronous on cache hits and survives cache eviction without DB updates', async () => {
+  const backing = new CountingStore(new Map([['code1', buildLink('code1')], ['code2', buildLink('code2')]]));
+  const batches: HitDelta[][] = [];
+  const batcher = new HitBatcher(async (batch) => {
+    batches.push(batch);
+    return { accepted: batch.reduce((n, [, count]) => n + count, 0), dropped: 0 };
+  }, 10, 5000);
+  const store = new CachedShortenerStore(backing, 1, batcher);
+  assert.ok(store.resolveRedirect);
+  await store.resolveRedirect('code1');
+  assert.ok(!(store.resolveRedirect('code1') instanceof Promise));
+  await store.resolveRedirect('code2');
+  await store.resolveRedirect('code1');
+  assert.equal(await store.resolveRedirect('unknown'), null);
+  await batcher.flush();
+  assert.deepEqual(batches, [[['code1', 3], ['code2', 1]]]);
+  assert.equal((await backing.findByCode('code1'))?.hitCount, 0);
 });

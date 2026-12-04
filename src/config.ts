@@ -40,6 +40,15 @@ const parsePositiveInt = (value: string | undefined, fallback: number): number =
 const RATE_LIMIT_WINDOW_MS = parsePositiveInt(process.env.RATE_LIMIT_WINDOW_MS, 60_000);
 const RATE_LIMIT_MAX_SHORTEN = parsePositiveInt(process.env.RATE_LIMIT_MAX_SHORTEN, 60);
 const REDIRECT_CACHE_MAX_ENTRIES = parsePositiveInt(process.env.REDIRECT_CACHE_MAX_ENTRIES, 50_000);
+const HIT_COLLECTOR_URL = process.env.HIT_COLLECTOR_URL;
+const HIT_COLLECTOR_TOKEN = process.env.HIT_COLLECTOR_TOKEN;
+const HIT_FLUSH_INTERVAL_MS = parsePositiveInt(process.env.HIT_FLUSH_INTERVAL_MS, 5_000);
+const HIT_MAX_PENDING_ENTRIES = parsePositiveInt(process.env.HIT_MAX_PENDING_ENTRIES, 50_000);
+if (Boolean(HIT_COLLECTOR_URL) !== Boolean(HIT_COLLECTOR_TOKEN)) {
+  throw new Error(
+    '[config] Set both HIT_COLLECTOR_URL and HIT_COLLECTOR_TOKEN to enable hit collection.',
+  );
+}
 const LOADTEST_BYPASS_KEY = process.env.LOADTEST_BYPASS_KEY || '';
 
 const parseTrustProxy = (value: string | undefined): TrustProxy | undefined => {
@@ -77,6 +86,10 @@ export const config = {
   RATE_LIMIT_WINDOW_MS,
   RATE_LIMIT_MAX_SHORTEN,
   REDIRECT_CACHE_MAX_ENTRIES,
+  HIT_COLLECTOR_URL,
+  HIT_COLLECTOR_TOKEN,
+  HIT_FLUSH_INTERVAL_MS,
+  HIT_MAX_PENDING_ENTRIES,
   LOADTEST_BYPASS_KEY,
   TRUST_PROXY,
 };

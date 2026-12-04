@@ -11,11 +11,27 @@ services:
       PORT: 3000
       BASE_URL: http://localhost:3000
       DATABASE_URL: postgresql://postgres:postgres@db:5432/urlshortener
+      HIT_COLLECTOR_URL: http://hit-collector:3001
+      HIT_COLLECTOR_TOKEN: ${HIT_COLLECTOR_TOKEN:-local-click-collector}
     depends_on:
       db:
         condition: service_healthy
       migrate:
         condition: service_completed_successfully
+      hit-collector:
+        condition: service_healthy
+
+  hit-collector:
+    build:
+      context: .
+    command: ['node', 'dist/hitCollector.js']
+    environment:
+      HIT_COLLECTOR_TOKEN: ${HIT_COLLECTOR_TOKEN:-local-click-collector}
+    healthcheck:
+      test: ['CMD', 'node', '-e', 'fetch("http://127.0.0.1:3001/healthz").then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))']
+      interval: 5s
+      timeout: 3s
+      retries: 5
 
   migrate:
     build:

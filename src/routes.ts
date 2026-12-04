@@ -1,4 +1,4 @@
-import { Router, type RequestHandler } from 'express';
+import { Router, type RequestHandler, type Response } from 'express';
 import { config } from './config';
 
 export interface ShortLink {
@@ -20,6 +20,7 @@ export interface ShortenerStoreLike {
   findByCode(code: string): Promise<ShortLink | null>;
   incrementHit(code: string): Promise<void>;
   getAll(): Promise<ShortLink[]>;
+  resolveRedirect?(code: string): RedirectTarget | null | Promise<RedirectTarget | null>;
 }
 
 export interface RouterDeps {
@@ -76,23 +77,41 @@ export const createRouter = ({ store, shortenRateLimiter }: RouterDeps): Router 
     }
   });
 
-  router.get('/r/:code', async (req, res) => {
-    const { code } = req.params;
-
-    try {
-      const redirectTarget = await store.findRedirectTargetByCode(code);
-      if (!redirectTarget) {
-        return res.status(404).json({ error: 'No URL was found for the provided code.' });
+  const countedResolver = store.resolveRedirect?.bind(store);
+  const resolve =
+    countedResolver ??
+    (async (code: string) => {
+      const target = await store.findRedirectTargetByCode(code);
+      if (target) {
+        void store.incrementHit(code).catch((err) => {
+          console.error('[GET /r/:code] incrementHit error:', err);
+        });
       }
-
-      void store.incrementHit(code).catch((err) => {
-        console.error('[GET /r/:code] incrementHit error:', err);
-      });
-
-      return res.redirect(302, redirectTarget.originalUrl);
+      return target;
+    });
+  const respond = (res: Response, target: RedirectTarget | null) => {
+    if (!target) {
+      return res.status(404).json({ error: 'No URL was found for the provided code.' });
+    }
+    if (countedResolver) {
+      // Express's location() retains URL encoding. A redirect needs only status and Location.
+      return res.status(302).location(target.originalUrl).end();
+    }
+    return res.redirect(302, target.originalUrl);
+  };
+  const redirectFailed = (res: Response, err: unknown) => {
+    console.error('[GET /r/:code] error:', err);
+    return res.status(500).json({ error: 'An internal server error occurred.' });
+  };
+  router.get('/r/:code', (req, res) => {
+    try {
+      const target = resolve(req.params.code);
+      if (target instanceof Promise) {
+        return target.then((value) => respond(res, value)).catch((err) => redirectFailed(res, err));
+      }
+      return respond(res, target);
     } catch (err) {
-      console.error('[GET /r/:code] error:', err);
-      return res.status(500).json({ error: 'An internal server error occurred.' });
+      return redirectFailed(res, err);
     }
   });
 

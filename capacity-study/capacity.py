@@ -102,6 +102,9 @@ class Lab:
         self.db = self.prefix + "-db"
         self.apps = [self.prefix + "-a", self.prefix + "-b"]
         self.net = self.prefix + "-network"
+        self.collector = self.prefix + "-collector"
+        self.counter_token = secrets.token_hex(24)
+        self.container_names = [self.db, *self.apps, self.collector]
         self.secret = secrets.token_hex(24)
         self.design = random.Random(20261120)
         self.trials = []
@@ -113,7 +116,9 @@ class Lab:
                      "-v", "ON_ERROR_STOP=1", "-U", "bench", "-d", database], data=sql)
 
     def start(self):
-        network_options = ["--internal", "--subnet", "172.30.252.0/28"] if self.args.bridge else []
+        if not self.args.bridge:
+            raise ValueError("This study requires an internal isolated bridge")
+        network_options = ["--internal", "--subnet", "172.30.252.0/28"]
         call(["docker", "network", "create", *network_options, self.net])
         env = dict(os.environ, POSTGRES_PASSWORD=self.secret)
         call(["docker", "run", "-d", "--pull=never", "--name", self.db, "--network", self.net,
@@ -141,7 +146,9 @@ FROM "Url";""")
         module = call(["docker", "run", "--rm", "--pull=never", "--network", "none", "--entrypoint",
                        "sha256sum", self.args.image, "/app/dist/shortenerStore.js"]).split()[0]
         if module != APP_MODULE:
-            raise RuntimeError("App module does not match the deployed revision")
+            raise RuntimeError("App database store module does not match the deployed revision")
+        collector_module = call(["docker", "run", "--rm", "--pull=never", "--network", "none", "--entrypoint",
+                                 "sha256sum", self.args.image, "/app/dist/hitCollector.js"]).split()[0]
         metadata = {
             "started_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
             "source": self.args.source,
@@ -151,6 +158,10 @@ FROM "Url";""")
             "app_cpu_limit": CPU_LIMIT,
             "app_memory_limit": APP_MEMORY_LIMIT,
             "db_cpu_limit": 0.95,
+            "collector_cpu_limit": 0.25,
+            "collector_memory_limit": "512m",
+            "collector_module_sha256": collector_module,
+            "collector_placement": "shares the DB core",
             "app_image": call(["docker", "image", "inspect", "--format", "{{.Id}} {{.Architecture}} {{json .RepoDigests}}", self.args.image]),
             "db_image": call(["docker", "image", "inspect", "--format", "{{.Id}} {{.Architecture}} {{json .RepoDigests}}", self.args.db_image]),
             "app_module_sha256": module,
@@ -165,14 +176,41 @@ FROM "Url";""")
         file_json(self.out / "environment.json", metadata)
         print("ENVIRONMENT " + json.dumps({k: metadata[k] for k in ("source", "platform", "cores", "app_image", "db_version", "client")}), flush=True)
 
+    def start_collector(self):
+        env = dict(os.environ, HIT_COLLECTOR_TOKEN=self.counter_token)
+        call(["docker", "run", "-d", "--pull=never", "--name", self.collector,
+              "--network", self.net, "--network-alias", "hit-collector",
+              "--cpuset-cpus", str(self.cores[2]), "--cpus", "0.25", "--memory", "512m",
+              "-e", "HIT_COLLECTOR_TOKEN", self.args.image, "node", "dist/hitCollector.js"], env=env)
+        details = json.loads(call(["docker", "inspect", "--format", "{{json .NetworkSettings.Networks}}",
+                                   self.collector]))
+        address = details[self.net]["IPAddress"]
+        if not re.fullmatch(r"172\.30\.252\.(?:[2-9]|1[0-4])", address):
+            raise RuntimeError("Collector outside the internal lab bridge")
+        self.collector_origin = "http://" + address + ":3001"
+        for _ in range(75):
+            ready = call(["curl", "--noproxy", "*", "--max-time", "1", "-fsS",
+                          self.collector_origin + "/healthz"], check=False)
+            if ready == '{"status":"ok"}':
+                return
+            time.sleep(.2)
+        raise RuntimeError("Collector did not become ready")
+
+    def collector_stats(self):
+        return json.loads(call(["curl", "--noproxy", "*", "--max-time", "3", "-fsS",
+                               "-H", "Authorization: Bearer " + self.counter_token,
+                               self.collector_origin + "/stats"]))
+
     def start_apps(self, database):
         origins = []
         for slot, name in enumerate(self.apps):
-            env = dict(os.environ, DATABASE_URL=f"postgresql://bench:{self.secret}@db:5432/{database}")
+            env = dict(os.environ, DATABASE_URL=f"postgresql://bench:{self.secret}@db:5432/{database}",
+                       HIT_COLLECTOR_TOKEN=self.counter_token, HIT_COLLECTOR_URL="http://hit-collector:3001")
             publish = [] if self.args.bridge else ["-p", "127.0.0.1::3000"]
             call(["docker", "run", "-d", "--pull=never", "--name", name, "--network", self.net,
                   "--cpuset-cpus", str(self.cores[slot]), "--cpus", CPU_LIMIT, "--memory", APP_MEMORY_LIMIT,
                   *publish, "-e", "DATABASE_URL", "-e", "BASE_URL=http://bench.invalid",
+                  "-e", "HIT_COLLECTOR_TOKEN", "-e", "HIT_COLLECTOR_URL",
                   "-e", "NODE_ENV=production", "-e", "TRUST_PROXY=false", "-e", "RATE_LIMIT_MAX_SHORTEN=1000000",
                   self.args.image], env=env)
             if self.args.bridge:
@@ -197,7 +235,7 @@ FROM "Url";""")
         return origins
 
     def hits(self, database):
-        return int(self.psql(database, 'SELECT coalesce(sum("hitCount"), 0) FROM "Url"'))
+        return self.collector_stats()["total"]
 
     def drained_warmup(self, database):
         started = time.monotonic()
@@ -296,16 +334,17 @@ FROM "Url";""")
         print(f"START {index:02} {stage} {rate} RPS", flush=True)
         try:
             self.psql("bench", f"CREATE DATABASE {database} TEMPLATE study_template")
+            self.start_collector()
             origins = self.start_apps(database)
             pre = self.phase(out, "warmup", warmup, seed, warm_rate - warm_creates, warm_creates, origins)
             warm_hits, baseline_stable = self.drained_warmup(database)
             file_json(out / "warmup-hits.json", warm_hits)
             baseline = warm_hits[-1]["hits"]
             self.psql(database, "SELECT pg_stat_statements_reset()")
-            before = {name: container_cpu(name) for name in [self.db, *self.apps]}
+            before = {name: container_cpu(name) for name in self.container_names}
             measure = self.phase(out, "measure", seconds, seed, redirects, creates, origins, database)
             ended = time.monotonic()
-            states = {name: container_state(name) for name in [self.db, *self.apps]}
+            states = {name: container_state(name) for name in self.container_names}
             file_json(out / "container-state.json", states)
             after = {name: container_cpu(name) for name, state in states.items() if state["Running"]}
             expected = baseline + measure["redirect"]["success"] + 2
@@ -328,7 +367,21 @@ FROM "Url";""")
             for i, app in enumerate(self.apps):
                 logs = subprocess.run(["docker", "logs", "--tail", "200", app], capture_output=True, text=True)
                 (out / f"app-{i}.log").write_text(logs.stdout + logs.stderr)
+            collector_stats = self.collector_stats()
+            file_json(out / "collector-stats.json", collector_stats)
+            def sum_metric(metric):
+                points = [float(value) for text in probes
+                          for value in re.findall(r"^" + metric + r"(?:\{[^\n]*\})? ([\d.eE+-]+)$", text, re.M)]
+                return sum(points) if len(points) == len(self.apps) else None
+            metrics = {key: sum_metric(key) for key in (
+                "hit_count_sent_total", "hit_count_dropped_total", "hit_count_unconfirmed_total",
+                "hit_count_pending", "hit_count_in_flight")}
             stored = self.psql(database, 'SELECT count(*), sum("hitCount") FROM "Url"')
+            counter_ok = (baseline_stable and collector_stats["total"] == expected
+                          and collector_stats["dropped"] == 0
+                          and metrics["hit_count_sent_total"] == collector_stats["total"]
+                          and all(metrics[key] == 0 for key in metrics if key != "hit_count_sent_total")
+                          and stored.split("|")[1] == "0")
             (out / "db-counts.txt").write_text(stored + "\n")
             statements = self.psql(database, """
 SELECT calls, rows, total_exec_time, mean_exec_time, shared_blks_hit, shared_blks_read,
@@ -336,21 +389,21 @@ SELECT calls, rows, total_exec_time, mean_exec_time, shared_blks_hit, shared_blk
 FROM pg_stat_statements ORDER BY total_exec_time DESC;""", csv=True)
             (out / "db-statements.csv").write_text(statements + "\n")
         finally:
-            call(["docker", "rm", "-fv", *self.apps], check=False)
+            call(["docker", "rm", "-fv", *self.apps, self.collector], check=False)
             self.psql("bench", f"DROP DATABASE IF EXISTS {database} WITH (FORCE)")
         valid = (measure["client_cpu_p95"] < .80
                  and measure.get("client_schedule_lag_p99_ms", 0) < 5
                  and measure.get("client_late", 0) == 0
                  and (not self.args.scheduled_latency or measure.get("client_schedule_lag_p999_ms", 0) < 20))
         passed = all([
-            valid, measure["exit"] == 0, measure["dropped"] == 0,
+            valid, measure["exit"] == 0, measure["dropped"] == 0, counter_ok,
             all(state["Running"] for state in states.values()),
             measure["redirect"]["completed"] == measure["redirect"]["offered"],
             measure["shorten"]["completed"] == measure["shorten"]["offered"],
         ])
         result = dict(index=index, stage=stage, rps=rate, seed=seed, valid=valid, passed=passed,
                       warmup_seconds=warmup, warmup_rps=warm_rate, measure_seconds=seconds, warmup=pre, measure=measure,
-                      db_stored=stored, hit_audit=audit, container_states=states,
+                      db_stored=stored, hit_audit=audit, collector_stats=collector_stats, counter_metrics=metrics, counter_ok=counter_ok, container_states=states,
                       elapsed_sec=round(time.monotonic() - phase_begin, 2))
         self.trials.append(result)
         file_json(out / "trial.json", result)
@@ -361,11 +414,11 @@ FROM pg_stat_statements ORDER BY total_exec_time DESC;""", csv=True)
                 "throttled_periods": after[name]["nr_throttled"] - before[name]["nr_throttled"],
                 "periods": after[name]["nr_periods"] - before[name]["nr_periods"],
             }
-            for slot, name in zip(("db", "app_a", "app_b"), (self.db, *self.apps))
+            for slot, name in zip(("db", "app_a", "app_b", "collector"), self.container_names)
             if name in after
         }
         summary = dict(index=index, stage=stage, rate=rate, valid=valid, passed=passed, cpu=cpu,
-                       hit_audit=audit, container_states=states, **measure)
+                       hit_audit=audit, collector_stats=collector_stats, counter_metrics=metrics, counter_ok=counter_ok, db_stored=stored, container_states=states, **measure)
         print("TRIAL " + json.dumps(summary, separators=(",", ":")), flush=True)
         return result
 
@@ -450,7 +503,7 @@ FROM pg_stat_statements ORDER BY total_exec_time DESC;""", csv=True)
                        "runs": len(runs), "indices": [row["index"] for row in runs]} for rate, runs in results.items()}
 
     def clean(self):
-        call(["docker", "rm", "-fv", *self.apps, self.db], check=False)
+        call(["docker", "rm", "-fv", *self.container_names], check=False)
         call(["docker", "network", "rm", self.net], check=False)
 
 

@@ -62,6 +62,8 @@ type MockRes = {
   status: (code: number) => MockRes;
   json: (body: unknown) => MockRes;
   redirect: (status: number, url: string) => MockRes;
+  location: (url: string) => MockRes;
+  end: () => MockRes;
 };
 
 const createMockRes = (): MockRes => {
@@ -78,6 +80,14 @@ const createMockRes = (): MockRes => {
     redirect(status: number, url: string) {
       res.redirectCode = status;
       res.redirectUrl = url;
+      return res;
+    },
+    location(url: string) {
+      res.redirectCode = res.statusCode;
+      res.redirectUrl = url;
+      return res;
+    },
+    end() {
       return res;
     },
   };
@@ -122,6 +132,8 @@ const invokeRoute = async ({
             () => resolve(),
             (err) => reject(err),
           );
+        } else if (maybePromise === res) {
+          resolve();
         }
       } catch (err) {
         reject(err);
@@ -293,4 +305,24 @@ test('GET /r/:code returns 404 for unknown code', async () => {
   });
 
   assert.equal(res.statusCode, 404);
+});
+
+test('counted resolver redirects without an additional database hit increment', async () => {
+  const store = new InMemoryStore();
+  const created = await store.create('https://example.com/redirect-target');
+  let hits = 0;
+  const counted = Object.assign(store, {
+    resolveRedirect(code: string) {
+      if (code !== created.code) return null;
+      hits += 1;
+      return { code, originalUrl: created.originalUrl };
+    },
+  });
+  const router = createRouter({ store: counted, shortenRateLimiter: noOpRateLimiter });
+  const res = createMockRes();
+  await invokeRoute({ router, method: 'get', path: '/r/:code', req: { params: { code: created.code } }, res });
+  assert.equal(res.redirectCode, 302);
+  assert.equal(res.redirectUrl, created.originalUrl);
+  assert.equal(hits, 1);
+  assert.equal(created.hitCount, 0);
 });

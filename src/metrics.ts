@@ -1,5 +1,6 @@
 import type { Request, RequestHandler } from 'express';
-import { Counter, Histogram, Registry, collectDefaultMetrics } from 'prom-client';
+import { Counter, Gauge, Histogram, Registry, collectDefaultMetrics } from 'prom-client';
+import type { HitBatcher } from './hitBatcher';
 
 export const metricsRegistry = new Registry();
 
@@ -109,4 +110,35 @@ export const observeStoreOperation = async <T>(
 
 export const observeUniqueCodeAttempts = (attempts: number): void => {
   uniqueCodeAttempts.observe(attempts);
+};
+
+export const registerHitBatcherMetrics = (batcher: HitBatcher): void => {
+  for (const [key, name, help] of [
+    ['sent', 'hit_count_sent_total', 'Clicks confirmed accepted by the collector'],
+    ['dropped', 'hit_count_dropped_total', 'Clicks dropped by pending or collector capacity'],
+    ['unconfirmed', 'hit_count_unconfirmed_total', 'Clicks sent without a confirmed receipt'],
+  ] as const) {
+    new Counter({
+      name,
+      help,
+      registers: [metricsRegistry],
+      collect() {
+        this.reset();
+        this.inc(batcher.stats[key]);
+      },
+    });
+  }
+  for (const [key, name, help] of [
+    ['pending', 'hit_count_pending', 'Clicks waiting to be sent'],
+    ['inFlight', 'hit_count_in_flight', 'Clicks in the current batch'],
+  ] as const) {
+    new Gauge({
+      name,
+      help,
+      registers: [metricsRegistry],
+      collect() {
+        this.set(batcher.stats[key]);
+      },
+    });
+  }
 };
