@@ -1,4 +1,4 @@
-name: Independent four-core Rust SLO confirmations at one rate per fresh host
+name: Adjacent Rust rates on fresh four-core N2 hosts with the same exclusive client
 on:
   push:
     branches:
@@ -24,7 +24,7 @@ jobs:
       max-parallel: 9
       matrix:
         repeat: [0, 1, 2]
-        rate: [100000, 103000, 106000, 109000, 112000]
+        rate: [101000, 102000, 104000, 105000, 107000, 108000]
     steps:
       - name: Require four-core Neoverse-N2 runner
         run: |
@@ -109,7 +109,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: rust-fresh-${{ matrix.rate }}-rep-${{ matrix.repeat }}-attempt-${{ github.run_attempt }}
+          name: rust-adjacent-${{ matrix.rate }}-rep-${{ matrix.repeat }}-attempt-${{ github.run_attempt }}
           path: |
             /tmp/host-calibration
             /tmp/study
