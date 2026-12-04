@@ -1,42 +1,152 @@
-name: Isolated single-core generator cadence calibration
+name: SLO capacity with independently calibrated native generator
 on:
   push:
     branches:
       - codex/language-comparison-20261204
 permissions:
   contents: read
+  actions: read
 env:
+  NODE_IMAGE: local/language-node:3a9e9aaf
+  GO_APP_IMAGE: local/language-go:study
+  RUST_IMAGE: local/language-rust:study
+  DB_IMAGE: postgres@sha256:83abe4d94e4c5087eb7c3d2663ca876a9e6023746e5be468fda1d6e7152b4054
   DRIVER_IMAGE: golang@sha256:f6751d823c26342f9506c03797d2527668d095b0a15f1862cddb4d927a7a4ced
+  GENERATOR_TICK_US: '100'
+  GOGC: 'off'
+  GOMEMLIMIT: '3072MiB'
 jobs:
-  calibrate:
+  discover:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        tick: [100, 200]
-        repeat: [0, 1, 2]
+        variant: [node, go, rust]
     steps:
+      - name: Require four-core Neoverse-N2 runner
+        run: |
+          test "$(nproc)" = 4
+          lscpu | grep -F 'Neoverse-N2'
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Compile internal-only fixture and calibration client
+      - name: Build and self-test generator, no application or DB involved
         run: |
           docker pull --platform linux/arm64 "$DRIVER_IMAGE"
           cd capacity-study
           g++ -std=c++20 -O3 -pthread native-calibration-client.cpp -o native-client -lz
           g++ -std=c++20 -O3 -pthread -static native-fixture.cpp -o native-fixture
-      - name: Calibrate fixed-cadence scheduler on one dedicated core
-        env:
-          GENERATOR_TICK_US: ${{ matrix.tick }}
+          ./native-client selftest
+          docker run --rm --network none -e CGO_ENABLED=0 -v "$PWD:/lab" -w /lab "$DRIVER_IMAGE" go build -trimpath -o boundary-client capacity-boundary-client.go
+          cat > native-driver <<'EOF'
+          #!/bin/sh
+          base="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+          if [ "$1" = prime ]; then exec "$base/boundary-client" "$@"; fi
+          exec "$base/native-client" "$@"
+          EOF
+          chmod +x native-driver
+      - name: Independent same-host 70k RPS calibration (45s, exclusive generator core)
         run: |
           ulimit -n 65535
-          python3 capacity-study/calibrate-generator.py --client native --cores 1 \
-            --repeat '${{ matrix.repeat }}' --source '${{ github.sha }}' --driver "$PWD/capacity-study/native-client" --fixture "$PWD/capacity-study/native-fixture" \
-            --out /tmp/calibration
+          python3 capacity-study/calibrate-generator.py --client native --cores 1 --rates 70000 --seconds 45 \
+            --source '${{ github.sha }}' --driver "$PWD/capacity-study/native-client" --fixture "$PWD/capacity-study/native-fixture" \
+            --out /tmp/host-calibration
+          python3 -c 'import json; v=json.load(open("/tmp/host-calibration/result.json")); assert v["max_calibration_pass"]==70000 and all(t["passed"] for t in v["outcomes"])'
+      - uses: actions/download-artifact@v4
+        with:
+          name: language-arm64-images
+          path: /tmp/language-images
+          run-id: 47278677593
+          github-token: ${{ github.token }}
+      - name: Load exact prior images; no builds or registry push
+        run: |
+          gzip -dc /tmp/language-images/images.tar.gz | docker load
+          docker pull --platform linux/arm64 "$DB_IMAGE"
+      - name: Discover capacity on identical service quotas, exclusive calibrated driver
+        run: |
+          ulimit -n 65535
+          python3 capacity-study/language-boundary.py --mode discover --variant '${{ matrix.variant }}' \
+            --source '${{ github.sha }}' --driver "$PWD/capacity-study/native-driver" --native-binary "$PWD/capacity-study/native-client" --calibration /tmp/host-calibration --out /tmp/native-results
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: generator-calibration-tick${{ matrix.tick }}-native-1-${{ matrix.repeat }}
-          path: /tmp/calibration
+          name: native-boundary-calibration-discover-${{ matrix.variant }}
+          path: /tmp/host-calibration
+          retention-days: 14
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-boundary-discovery-${{ matrix.variant }}
+          path: /tmp/native-results
+          retention-days: 14
+  confirm:
+    needs: discover
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 24
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [node, go, rust]
+        repeat: [0, 1, 2]
+    steps:
+      - name: Require four-core Neoverse-N2 runner
+        run: |
+          test "$(nproc)" = 4
+          lscpu | grep -F 'Neoverse-N2'
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build and self-test generator, no application or DB involved
+        run: |
+          docker pull --platform linux/arm64 "$DRIVER_IMAGE"
+          cd capacity-study
+          g++ -std=c++20 -O3 -pthread native-calibration-client.cpp -o native-client -lz
+          g++ -std=c++20 -O3 -pthread -static native-fixture.cpp -o native-fixture
+          ./native-client selftest
+          docker run --rm --network none -e CGO_ENABLED=0 -v "$PWD:/lab" -w /lab "$DRIVER_IMAGE" go build -trimpath -o boundary-client capacity-boundary-client.go
+          cat > native-driver <<'EOF'
+          #!/bin/sh
+          base="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+          if [ "$1" = prime ]; then exec "$base/boundary-client" "$@"; fi
+          exec "$base/native-client" "$@"
+          EOF
+          chmod +x native-driver
+      - name: Independent same-host 70k RPS calibration (45s, exclusive generator core)
+        run: |
+          ulimit -n 65535
+          python3 capacity-study/calibrate-generator.py --client native --cores 1 --rates 70000 --seconds 45 \
+            --source '${{ github.sha }}' --driver "$PWD/capacity-study/native-client" --fixture "$PWD/capacity-study/native-fixture" \
+            --out /tmp/host-calibration
+          python3 -c 'import json; v=json.load(open("/tmp/host-calibration/result.json")); assert v["max_calibration_pass"]==70000 and all(t["passed"] for t in v["outcomes"])'
+      - uses: actions/download-artifact@v4
+        with:
+          name: language-arm64-images
+          path: /tmp/language-images
+          run-id: 47278677593
+          github-token: ${{ github.token }}
+      - name: Load exact prior images; no builds or registry push
+        run: |
+          gzip -dc /tmp/language-images/images.tar.gz | docker load
+          docker pull --platform linux/arm64 "$DB_IMAGE"
+      - uses: actions/download-artifact@v4
+        with:
+          name: native-boundary-discovery-${{ matrix.variant }}
+          path: /tmp/native-input
+      - name: Independently confirm adjacent throughput levels
+        run: |
+          ulimit -n 65535
+          python3 capacity-study/language-boundary.py --mode confirm --variant '${{ matrix.variant }}' --repeat '${{ matrix.repeat }}' \
+            --source '${{ github.sha }}' --driver "$PWD/capacity-study/native-driver" --native-binary "$PWD/capacity-study/native-client" --calibration /tmp/host-calibration --discovery /tmp/native-input/result.json --out /tmp/native-results
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-boundary-calibration-confirm-${{ matrix.variant }}-${{ matrix.repeat }}
+          path: /tmp/host-calibration
+          retention-days: 14
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-boundary-confirm-${{ matrix.variant }}-${{ matrix.repeat }}
+          path: /tmp/native-results
           retention-days: 14

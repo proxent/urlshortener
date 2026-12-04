@@ -15,6 +15,7 @@ p.add_argument("--out",type=Path,required=True)
 p.add_argument("--source",required=True)
 p.add_argument("--rates",default=None)
 p.add_argument("--repeat",type=int,default=0)
+p.add_argument("--seconds",type=int,default=30)
 c=p.parse_args()
 a=SimpleNamespace(out=c.out,cpus=None,k6=c.driver,scheduled_latency=True,shared_driver=False,
                   redirect_inflight=12000,shorten_inflight=2000)
@@ -89,12 +90,12 @@ def test(rps,seconds,seed,stage):
 try:
     m.call(["docker","network","create","--internal","--subnet","172.30.252.0/28",lab.net])
     for rps in rates:
-        test(rps,30,[341202612,872665125,2996432464][c.repeat],"calibrate")
+        test(rps,c.seconds,[341202612,872665125,2996432464][c.repeat],"calibrate")
     valid=[t["rps"] for t in trials if t["passed"]]
     high=max(valid, default=None)
     if high is not None and not c.rates:
         test(high,60,[391725015,2498171313,1376550107][c.repeat],"confirm")
-    result=dict(client=c.client,cores=c.cores,repeat=c.repeat,max_30s_pass=high,
+    result=dict(client=c.client,cores=c.cores,repeat=c.repeat,calibration_seconds=c.seconds,max_calibration_pass=high,
                 confirmed_60s=[t["rps"] for t in trials if t["stage"]=="confirm" and t["passed"]],
                 outcomes=[{"rps":t["rps"],"stage":t["stage"],"passed":t["passed"],"generator_valid":t["generator_valid"],"fixture_valid":t["fixture_valid"],"correct":t["correct"],"fixture_latency_ok":t["fixture_latency_ok"]} for t in trials])
     m.file_json(lab.out/"result.json",result);print("CALIBRATION_RESULT "+json.dumps(result,separators=(",",":")),flush=True)

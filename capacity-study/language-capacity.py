@@ -467,6 +467,9 @@ FROM "Url";""")
             idles=[row["per_core_idle"][share] for row in cpu_samples if arrival_start+.5<=row["t"]<=arrival_start+seconds]
             result["shared_core_idle_median"]=statistics.median(idles) if idles else 0
             result["shared_core_idle_p05"]=statistics.quantiles(idles,n=20,method="inclusive")[0] if len(idles)>2 else 0
+        if "generator_diagnostics" in metrics:
+            result["generator_diagnostics"]=metrics["generator_diagnostics"]
+            result["client_pool_exhausted"]=metrics["generator_diagnostics"].get("pool_exhausted",0)
         if "generator_lag_ms" in metrics:
             result["client_schedule_lag_p99_ms"] = metrics["generator_lag_ms"]["p(99)"]
             result["client_schedule_lag_p999_ms"] = metrics["generator_lag_ms"].get("p(99.9)", 0)
@@ -503,8 +506,8 @@ FROM "Url";""")
             contract_clicks = self.contract(out, origins)
             prime = self.prime(out, origins) if self.args.prime_cache else {"completed": 0}
             pre = self.phase(out, "warmup", warmup, seed, warm_rate - warm_creates, warm_creates, origins)
-            warm_min = contract_clicks + prime["completed"] + pre["redirect"]["success"] + 2
-            warm_max = contract_clicks + prime["completed"] + pre["redirect"]["completed"] + 2
+            warm_min = contract_clicks + prime["completed"] + pre["redirect"]["success"] + getattr(self.args,"driver_preflight_redirects",2)
+            warm_max = contract_clicks + prime["completed"] + pre["redirect"]["completed"] + getattr(self.args,"driver_preflight_redirects",2)
             warm_hits, baseline_stable = self.drained_warmup(database, origins, warm_min, warm_max)
             file_json(out / "warmup-hits.json", warm_hits)
             baseline = warm_hits[-1]["hits"]
@@ -519,8 +522,8 @@ FROM "Url";""")
             after = {name: container_cpu(name) for name, state in states.items() if state["Running"]}
             if self.args.profile_mode:
                 self.profile_signal(out, False)
-            expected = baseline + measure["redirect"]["success"] + 2
-            upper = baseline + measure["redirect"]["completed"] + 2
+            expected = baseline + measure["redirect"]["success"] + getattr(self.args,"driver_preflight_redirects",2)
+            upper = baseline + measure["redirect"]["completed"] + getattr(self.args,"driver_preflight_redirects",2)
             drained, post_stable = self.drained_warmup(database, origins, expected, upper)
             audit = dict(baseline=baseline, baseline_stable=baseline_stable, minimum_expected=expected, drain=drained)
             file_json(out / "hit-audit.json", audit)
@@ -545,7 +548,7 @@ FROM "Url";""")
                 "hit_count_sent_total", "hit_count_dropped_total", "hit_count_unconfirmed_total",
                 "hit_count_pending", "hit_count_in_flight")}
             stored = self.psql(database, 'SELECT count(*), sum("hitCount") FROM "Url"')
-            maximum_expected = baseline + measure["redirect"]["completed"] + 2
+            maximum_expected = baseline + measure["redirect"]["completed"] + getattr(self.args,"driver_preflight_redirects",2)
             counter_ok = (baseline_stable and post_stable and expected <= collector_stats["total"] <= maximum_expected
                           and collector_stats["dropped"] == 0
                           and metrics["hit_count_sent_total"] == collector_stats["total"]
@@ -563,6 +566,7 @@ FROM pg_stat_statements ORDER BY total_exec_time DESC;""", csv=True)
         valid = (measure["client_cpu_p95"] < .80
                  and measure.get("client_schedule_lag_p99_ms", 0) < 5
                  and measure.get("client_late", 0) == 0
+                 and measure.get("client_pool_exhausted",0)==0
                  and (not self.args.scheduled_latency or measure.get("client_schedule_lag_p999_ms", 0) < 20)
                  and (not getattr(self.args,"shared_driver",False) or
                       (measure.get("shared_core_idle_median",0)>=.10 and measure.get("shared_core_idle_p05",0)>.02)))
@@ -574,7 +578,7 @@ FROM pg_stat_statements ORDER BY total_exec_time DESC;""", csv=True)
         ])
         result = dict(index=index, stage=stage, rps=rate, seed=seed, valid=valid, passed=passed,
                       variant=self.args.variant, image=self.args.image, prime=prime,
-                      warmup_seconds=warmup, warmup_rps=warm_rate, measure_seconds=seconds, warmup=pre, measure=measure,
+                      warmup_seconds=warmup, warmup_rps=warm_rate, measure_seconds=seconds, driver_preflight_redirects=getattr(self.args,"driver_preflight_redirects",2), warmup=pre, measure=measure,
                       db_stored=stored, hit_audit=audit, collector_stats=collector_stats, counter_metrics=metrics, counter_ok=counter_ok, container_states=states,
                       elapsed_sec=round(time.monotonic() - phase_begin, 2))
         self.trials.append(result)

@@ -71,13 +71,57 @@ static int selection(uint32_t seed,uint32_t salt,uint64_t i){
 }
 static bool ieq(string_view a,string_view b){if(a.size()!=b.size())return false;for(size_t i=0;i<a.size();i++){auto x=a[i],y=b[i];if(x>='A'&&x<='Z')x+=32;if(y>='A'&&y<='Z')y+=32;if(x!=y)return false;}return true;}
 static string_view trim(string_view a){while(!a.empty()&&(a.front()==' '||a.front()=='\t'||a.front()=='\r'||a.front()=='\n'))a.remove_prefix(1);while(!a.empty()&&(a.back()==' '||a.back()=='\t'||a.back()=='\r'||a.back()=='\n'))a.remove_suffix(1);return a;}
-static string_view field(string_view body,string_view key){
-  string token="\""+string(key)+"\"";auto p=body.find(token);if(p==string_view::npos)return{};
-  p=body.find(':',p+token.size());if(p==string_view::npos)return{};auto s=trim(body.substr(p+1));
-  if(s.empty()||s.front()!='"')return{};s.remove_prefix(1);auto q=s.find('"');if(q==string_view::npos)return{};
-  return s.substr(0,q);
-}
 static bool code_ok(string_view a){if(a.size()!=8)return false;for(char c:a)if(!((c>='0'&&c<='9')||(c>='A'&&c<='Z')||(c>='a'&&c<='z')||c=='_'||c=='-'))return false;return true;}
+struct JsonCursor {
+  string_view s;size_t i=0;
+  void ws(){while(i<s.size()&&(s[i]==' '||s[i]=='\t'||s[i]=='\n'||s[i]=='\r'))i++;}
+  bool take(char c){ws();if(i>=s.size()||s[i]!=c)return false;i++;return true;}
+  static bool hex(char c){return (c>='0'&&c<='9')||(c>='a'&&c<='f')||(c>='A'&&c<='F');}
+  bool str(string_view& raw){
+    if(!take('"'))return false;auto begin=i;
+    while(i<s.size()){
+      unsigned char c=s[i++];
+      if(c=='"'){raw=s.substr(begin,i-begin-1);return true;}
+      if(c<0x20)return false;
+      if(c=='\\'){
+        if(i==s.size())return false;
+        char e=s[i++];if(e=='u'){if(i+4>s.size())return false;for(int j=0;j<4;j++)if(!hex(s[i+j]))return false;i+=4;}
+        else if(string_view("\"\\/bfnrt").find(e)==string_view::npos)return false;
+      }
+    }
+    return false;
+  }
+  bool num(){
+    ws();auto start=i;if(i<s.size()&&s[i]=='-')i++;
+    if(i>=s.size())return false;
+    if(s[i]=='0')i++;
+    else{if(!(s[i]>='1'&&s[i]<='9'))return false;while(i<s.size()&&s[i]>='0'&&s[i]<='9')i++;}
+    if(i<s.size()&&s[i]=='.'){i++;auto b=i;while(i<s.size()&&s[i]>='0'&&s[i]<='9')i++;if(i==b)return false;}
+    if(i<s.size()&&(s[i]=='e'||s[i]=='E')){i++;if(i<s.size()&&(s[i]=='+'||s[i]=='-'))i++;auto b=i;while(i<s.size()&&s[i]>='0'&&s[i]<='9')i++;if(i==b)return false;}
+    return i>start;
+  }
+  bool value(int depth=0){
+    ws();if(depth>16||i>=s.size())return false;
+    if(s[i]=='"'){string_view raw;return str(raw);}
+    if(s[i]=='{'){i++;if(take('}'))return true;do{string_view k;if(!str(k)||!take(':')||!value(depth+1))return false;if(take('}'))return true;}while(take(','));return false;}
+    if(s[i]=='['){i++;if(take(']'))return true;do{if(!value(depth+1))return false;if(take(']'))return true;}while(take(','));return false;}
+    for(auto lit:{string_view("true"),string_view("false"),string_view("null")})if(s.substr(i,lit.size())==lit){i+=lit.size();return true;}
+    return num();
+  }
+};
+static bool valid_creation(string_view body,string_view expected){
+  JsonCursor p{body};if(!p.take('{'))return false;
+  bool saw_code=false,saw_url=false;string_view code,url;
+  if(p.take('}'))return false;
+  do{
+    string_view name;if(!p.str(name)||!p.take(':'))return false;
+    if(name=="code"){if(saw_code||!p.str(code))return false;saw_code=true;}
+    else if(name=="originalUrl"){if(saw_url||!p.str(url))return false;saw_url=true;}
+    else if(!p.value())return false;
+    if(p.take('}')){p.ws();return p.i==body.size()&&saw_code&&saw_url&&code_ok(code)&&url==expected;}
+  }while(p.take(','));
+  return false;
+}
 struct Conn{
   enum State{Closed,Idle,Connecting,Writing,Reading};
   int fd=-1,origin=0;State state=Closed;Sample* sample=nullptr;
@@ -93,12 +137,12 @@ struct Worker{
   Failure fail;array<vector<Conn*>,2> idle;
   vector<unique_ptr<Conn>> sockets;vector<Conn*> recycled,retired;
   size_t active=0,opened=0,peak=0;uint64_t done=0;
-  static constexpr size_t MAX_OPEN=14000;
+  static constexpr size_t MAX_OPEN=28000;
   Worker(Context& cx,int sh,int ns,int co):c(cx),shard(sh),nshards(ns),cpu(co){}
   ~Worker(){for(auto& x:sockets)if(x->fd>=0)close(x->fd);if(ep>=0)close(ep);}
   void ctl(Conn& x,uint32_t flags,int op){epoll_event e{};e.events=flags|EPOLLRDHUP;e.data.ptr=&x;if(epoll_ctl(ep,op,x.fd,&e)<0)throw runtime_error("epoll_ctl");}
   Conn* allocate(int o){
-    if(opened>=MAX_OPEN)return nullptr;
+    if(opened>=MAX_OPEN/size_t(nshards))return nullptr;
     Conn* x=nullptr;
     if(!recycled.empty()){x=recycled.back();recycled.pop_back();}else{sockets.push_back(make_unique<Conn>());x=sockets.back().get();}
     *x=Conn{};x->origin=o;
@@ -200,7 +244,7 @@ struct Worker{
     }else{
       if(data.size()<x.body_length)return false;body=data.substr(0,x.body_length);
     }
-    bool good=!x.is_post?(x.status==302&&x.location_ok):(x.status==201&&code_ok(field(body,"code"))&&field(body,"originalUrl")==x.original);
+    bool good=!x.is_post?(x.status==302&&x.location_ok):(x.status==201&&valid_creation(body,x.original));
     if(!good)fail.wrong++;
     finish(x,good,!x.close_after);return true;
   }
@@ -283,7 +327,13 @@ struct Worker{
 static double quant(vector<uint64_t>& ordered,double p){if(ordered.empty())return 1e9;double z=(ordered.size()-1)*p;size_t i=size_t(z);double v=ordered[i];if(i+1<ordered.size())v+=(ordered[i+1]-v)*(z-i);return v/1000;}
 int main(int argc,char**argv){
   try{
-    if(argc==2&&string(argv[1])=="version"){cout<<"capacity-native-epoll 2 (private bridge only)\n";return 0;}
+    if(argc==2&&string(argv[1])=="selftest"){
+      const string u="https://bench.invalid/new/measure/1/2";
+      const string b="{\"id\":1,\"code\":\"F1xture_\",\"originalUrl\":\""+u+"\",\"hitCount\":0}";
+      if(!valid_creation(b,u)||valid_creation(b+" garbage",u)||valid_creation("{\"code\":\"F1xture_\",\"originalUrl\":\""+u+"\",}",u)||valid_creation(b,"https://bench.invalid/different"))return 2;
+      cout<<"creation parser tests passed\n";return 0;
+    }
+    if(argc==2&&string(argv[1])=="version"){cout<<"capacity-native-epoll 3 (private bridge only)\n";return 0;}
     if(argc<2||string(argv[1])!="run")throw runtime_error("Only run/version; calibration client");
     string out;for(int i=2;i+1<argc;i++)if(string(argv[i])=="--summary-export")out=argv[i+1];if(out.empty())throw runtime_error("summary export required");
     auto targets=env("TARGET");auto comma=targets.find(',');if(comma==string::npos||targets.find(',',comma+1)!=string::npos)throw runtime_error("two origins only");
