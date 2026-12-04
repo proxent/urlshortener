@@ -209,11 +209,11 @@ FROM "Url";""")
                                "-H", "Authorization: Bearer " + self.counter_token,
                                self.collector_origin + "/stats"]))
 
-    def start_apps(self, database):
+    def start_apps(self, database, collector_enabled=True, rate_limit=1000000):
         origins = []
         for slot, name in enumerate(self.apps):
             env = dict(os.environ, DATABASE_URL=f"postgresql://bench:{self.secret}@db:5432/{database}",
-                       HIT_COLLECTOR_TOKEN=self.counter_token, HIT_COLLECTOR_URL="http://hit-collector:3001")
+                       HIT_COLLECTOR_TOKEN=self.counter_token if collector_enabled else "", HIT_COLLECTOR_URL="http://hit-collector:3001" if collector_enabled else "")
             publish = [] if self.args.bridge else ["-p", "127.0.0.1::3000"]
             profiling = ["-v", f"{HERE / 'profile-entry.cjs'}:/app/profile-entry.cjs:ro"] if self.args.profile_mode else []
             command = ["node", "/app/profile-entry.cjs"] if self.args.profile_mode else []
@@ -221,7 +221,7 @@ FROM "Url";""")
                   "--cpuset-cpus", str(self.cores[slot]), "--cpus", self.args.app_cpu_limit, "--memory", APP_MEMORY_LIMIT,
                   *publish, *profiling, "-e", "DATABASE_URL", "-e", "BASE_URL=http://bench.invalid",
                   "-e", "HIT_COLLECTOR_TOKEN", "-e", "HIT_COLLECTOR_URL",
-                  "-e", "NODE_ENV=production", "-e", "TRUST_PROXY=false", "-e", "RATE_LIMIT_MAX_SHORTEN=1000000",
+                  "-e", "NODE_ENV=production", "-e", "TRUST_PROXY=false", "-e", f"RATE_LIMIT_MAX_SHORTEN={rate_limit}",
                   self.args.image, *command], env=env)
             if self.args.bridge:
                 details = json.loads(call(["docker", "inspect", "--format", "{{json .NetworkSettings.Networks}}", name]))
@@ -243,6 +243,45 @@ FROM "Url";""")
                 raise RuntimeError("Trial replica did not become ready")
             origins.append(origin)
         return origins
+
+    def legacy_check(self, variant):
+        database = "legacy_fixture"
+        self.psql("bench", f"CREATE DATABASE {database} TEMPLATE study_template")
+        results = []
+        try:
+            origins = self.start_apps(database, collector_enabled=False, rate_limit=2)
+            def req(origin, method, path, status, body=None):
+                assert re.fullmatch(r"http://172\.30\.252\.(?:[2-9]|1[0-4]):3000",origin)
+                c=http.client.HTTPConnection(origin[7:],timeout=8)
+                try:
+                    c.request(method,path,body,{"Content-Type":"application/json"} if body is not None else {})
+                    r=c.getresponse()
+                    data=r.read()
+                    headers={k.lower():v for k,v in r.getheaders()}
+                    results.append({"method":method,"path":path,"status":r.status})
+                    assert r.status==status,(variant,method,path,r.status,data[:180])
+                    return data,headers
+                finally:
+                    c.close()
+            # JSON parser failure must precede and not consume the rate limit.
+            req(origins[0],"POST","/shorten",500,b"{")
+            original="https://bench.invalid/legacy"
+            first=json.loads(req(origins[0],"POST","/shorten",201,json.dumps({"url":original}).encode())[0])
+            req(origins[0],"POST","/shorten",201,b'{"url":"https://bench.invalid/legacy2"}')
+            data,headers=req(origins[0],"POST","/shorten",429,b'{"url":"https://bench.invalid/legacy3"}')
+            assert json.loads(data)=={"error":"Too many requests. Please try again later."}
+            assert headers.get("ratelimit-limit")=="2" and int(headers.get("retry-after","0"))>0
+            assert req(origins[1],"GET","/r/"+first["code"],302)[1]["location"]==original
+            assert req(origins[0],"GET","/r/00000001",302)[1]["location"]=="https://bench.invalid/seed/00000001"
+            for _ in range(40):
+                hits=int(self.psql(database,'SELECT COALESCE(sum("hitCount"),0) FROM "Url"'))
+                if hits==2:break
+                time.sleep(.2)
+            else:raise RuntimeError(f"{variant}: legacy counters did not persist")
+            file_json(self.out/f"legacy-{variant}.json",{"passed":True,"checks":results,"postgres_hits":hits})
+        finally:
+            call(["docker","rm","-fv",*self.apps],check=False)
+            self.psql("bench",f"DROP DATABASE {database} WITH (FORCE)")
 
     def contract(self, out, origins):
         # This is fixture traffic, separate from the measured arrivals.
@@ -295,7 +334,9 @@ FROM "Url";""")
             _,h=request(host,method,path,302); assert h.get("location")==want,(path,h.get("location"));redirects+=1
         prom=request(origins[0],"GET","/metrics",200)[0]
         assert all(name in prom for name in [b"http_requests_total",b"http_request_duration_seconds",b"hit_count_pending",b"store_operation_duration_seconds"])
-        file_json(out/"contract.json", {"passed":True,"checks":checks,"redirects":redirects})
+        for metric in (b"process_cpu_seconds_total",b"process_resident_memory_bytes"):
+            assert any(line.startswith(metric+b"{") and b'service="url-shortener"' in line for line in prom.splitlines()),(self.args.variant,metric,"missing dashboard series")
+        file_json(out/"contract.json", {"passed":True,"checks":checks,"redirects":redirects,"dashboard_metrics":True})
         return redirects
 
     def profile_signal(self, out, start):
@@ -689,6 +730,7 @@ def main():
             seed=args.trial_seed if args.trial_seed is not None else lab.design.randrange(2**32)
             for variant in order:
                 args.variant, args.image=variant, args.language_images[variant]
+                lab.legacy_check(variant)
                 lab.trial(args.rate,"probe",seed)
             result={t["variant"]:{"pass":t["passed"],"valid":t["valid"],"index":t["index"]} for t in lab.trials}
             file_json(lab.out/"result.json",result)
