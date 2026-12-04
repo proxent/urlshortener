@@ -145,7 +145,7 @@ FROM "Url";""")
         assert re.fullmatch(r"20000\|0\|[a-f0-9]{32}", self.fingerprint)
         module = call(["docker", "run", "--rm", "--pull=never", "--network", "none", "--entrypoint",
                        "sha256sum", self.args.image, "/app/dist/shortenerStore.js"]).split()[0]
-        if module != APP_MODULE:
+        if module != APP_MODULE and not self.args.allow_store_change:
             raise RuntimeError("App database store module does not match the deployed revision")
         collector_module = call(["docker", "run", "--rm", "--pull=never", "--network", "none", "--entrypoint",
                                  "sha256sum", self.args.image, "/app/dist/hitCollector.js"]).split()[0]
@@ -162,6 +162,8 @@ FROM "Url";""")
             "collector_memory_limit": "512m",
             "collector_module_sha256": collector_module,
             "collector_placement": "shares the DB core",
+            "profile_mode": self.args.profile_mode,
+            "app_variant": self.args.variant,
             "app_image": call(["docker", "image", "inspect", "--format", "{{.Id}} {{.Architecture}} {{json .RepoDigests}}", self.args.image]),
             "db_image": call(["docker", "image", "inspect", "--format", "{{.Id}} {{.Architecture}} {{json .RepoDigests}}", self.args.db_image]),
             "app_module_sha256": module,
@@ -207,12 +209,14 @@ FROM "Url";""")
             env = dict(os.environ, DATABASE_URL=f"postgresql://bench:{self.secret}@db:5432/{database}",
                        HIT_COLLECTOR_TOKEN=self.counter_token, HIT_COLLECTOR_URL="http://hit-collector:3001")
             publish = [] if self.args.bridge else ["-p", "127.0.0.1::3000"]
+            profiling = ["-v", f"{HERE / 'profile-entry.cjs'}:/app/profile-entry.cjs:ro"] if self.args.profile_mode else []
+            command = ["node", "/app/profile-entry.cjs"] if self.args.profile_mode else []
             call(["docker", "run", "-d", "--pull=never", "--name", name, "--network", self.net,
                   "--cpuset-cpus", str(self.cores[slot]), "--cpus", self.args.app_cpu_limit, "--memory", APP_MEMORY_LIMIT,
-                  *publish, "-e", "DATABASE_URL", "-e", "BASE_URL=http://bench.invalid",
+                  *publish, *profiling, "-e", "DATABASE_URL", "-e", "BASE_URL=http://bench.invalid",
                   "-e", "HIT_COLLECTOR_TOKEN", "-e", "HIT_COLLECTOR_URL",
                   "-e", "NODE_ENV=production", "-e", "TRUST_PROXY=false", "-e", "RATE_LIMIT_MAX_SHORTEN=1000000",
-                  self.args.image], env=env)
+                  self.args.image, *command], env=env)
             if self.args.bridge:
                 details = json.loads(call(["docker", "inspect", "--format", "{{json .NetworkSettings.Networks}}", name]))
                 address = details[self.net]["IPAddress"]
@@ -233,6 +237,24 @@ FROM "Url";""")
                 raise RuntimeError("Trial replica did not become ready")
             origins.append(origin)
         return origins
+
+    def profile_signal(self, out, start):
+        marker = "/tmp/profile.started" if start else "/tmp/profile.done"
+        for app in self.apps:
+            call(["docker", "kill", "--signal=USR2", app])
+        for i, app in enumerate(self.apps):
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline:
+                probe = subprocess.run(["docker", "exec", app, "test", "-f", marker],
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                if probe.returncode == 0:
+                    break
+                time.sleep(.15)
+            else:
+                raise RuntimeError(f"Profile marker missing: {app} {marker}")
+            if not start:
+                for ext in ("cpuprofile", "stats.json"):
+                    call(["docker", "cp", f"{app}:/tmp/profile.{ext}", str(out / f"app-{i}.{ext}")])
 
     def hits(self, database):
         return self.collector_stats()["total"]
@@ -328,8 +350,10 @@ FROM "Url";""")
         seed = self.design.randrange(2**32) if seed is None else seed
         creates = round(rate * .02)
         redirects = rate - creates
+        if self.args.profile_mode == "shorten":
+            creates, redirects = 200, 1
         warm_rate = min(rate, self.args.warmup_rate or rate)
-        warm_creates = round(warm_rate * .02)
+        warm_creates = 200 if self.args.profile_mode == "shorten" else round(warm_rate * .02)
         phase_begin = time.monotonic()
         print(f"START {index:02} {stage} {rate} RPS", flush=True)
         try:
@@ -341,12 +365,16 @@ FROM "Url";""")
             file_json(out / "warmup-hits.json", warm_hits)
             baseline = warm_hits[-1]["hits"]
             self.psql(database, "SELECT pg_stat_statements_reset()")
+            if self.args.profile_mode:
+                self.profile_signal(out, True)
             before = {name: container_cpu(name) for name in self.container_names}
             measure = self.phase(out, "measure", seconds, seed, redirects, creates, origins, database)
             ended = time.monotonic()
             states = {name: container_state(name) for name in self.container_names}
             file_json(out / "container-state.json", states)
             after = {name: container_cpu(name) for name, state in states.items() if state["Running"]}
+            if self.args.profile_mode:
+                self.profile_signal(out, False)
             expected = baseline + measure["redirect"]["success"] + 2
             drained = []
             for delay in (0, 2, 5, 10, 20, 40, 60):
@@ -511,6 +539,9 @@ FROM pg_stat_statements ORDER BY total_exec_time DESC;""", csv=True)
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--image", required=True)
+    parser.add_argument("--profile-mode", choices=("mixed", "shorten"))
+    parser.add_argument("--variant", default="baseline")
+    parser.add_argument("--allow-store-change", action="store_true")
     parser.add_argument("--app-cpu-limit", choices=("0.7", "1.0"), default="0.7")
     parser.add_argument("--db-cpu-limit", choices=("0.95", "0.35"), default="0.95")
     parser.add_argument("--db-image", required=True)
