@@ -581,7 +581,7 @@ def main():
     parser.add_argument("--baseline-source")
     parser.add_argument("--pair-order", choices=("ab", "ba"), default="ab")
     parser.add_argument("--allow-store-change", action="store_true")
-    parser.add_argument("--app-cpu-limit", choices=("0.6", "0.65", "0.7", "0.8", "1.0"), default="0.7")
+    parser.add_argument("--app-cpu-limit", choices=("0.55", "0.6", "0.65", "0.7", "0.8", "1.0"), default="0.7")
     parser.add_argument("--db-cpu-limit", choices=("0.95", "0.75", "0.35"), default="0.95")
     parser.add_argument("--db-image", required=True)
     parser.add_argument("--source", required=True)
@@ -608,7 +608,7 @@ def main():
     parser.add_argument("--shorten-inflight", type=int, default=125)
     parser.add_argument("--scheduled-latency", action="store_true")
     args = parser.parse_args()
-    if (args.app_cpu_limit, args.db_cpu_limit) not in (("0.6", "0.95"), ("0.65", "0.95"), ("0.7", "0.95"), ("0.8", "0.75"), ("1.0", "0.35")):
+    if (args.app_cpu_limit, args.db_cpu_limit) not in (("0.55", "0.95"), ("0.6", "0.95"), ("0.65", "0.95"), ("0.7", "0.95"), ("0.8", "0.75"), ("1.0", "0.35")):
         raise ValueError("Keep the total app+DB+collector CPU quota at or below the original allocation")
     args.coarse = CLOSEST_RPS
     if args.explore_rates:
