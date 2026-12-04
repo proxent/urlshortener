@@ -206,6 +206,16 @@ test('native cached redirects keep Express encoding, Helmet headers, metrics and
     assert.equal(batcher.stats.pending, 6);
     const metrics = await (await fetch(`${origin(fast)}/metrics`)).text();
     assert.match(metrics, /http_requests_total\{method="GET",route="\/r\/:code",status_code="302"[^\n]*\} 5(?:\n|$)/);
+    const prepared = store.resolveCachedRedirect?.(code);
+    assert.ok(prepared?.responseHeaders, 'the static header path must really be active');
+    const oldHeaders = prepared.responseHeaders;
+    const changed = 'https://example.com/updated%20path';
+    backing.findByCode = async () => ({ id: 1, code, originalUrl: changed, createdAt: new Date(), hitCount: 0 });
+    await store.findByCode(code);
+    assert.equal(prepared.responseHeaders, undefined, 'refresh invalidates the wire header template');
+    const refreshed = await fetch(`${origin(fast)}/r/${code}`, { redirect: 'manual', headers: { connection: 'close' } });
+    assert.equal(refreshed.headers.get('location'), changed);
+    assert.notEqual(prepared.responseHeaders, oldHeaders);
   } finally {
     classic.closeAllConnections();
     fast.closeAllConnections();

@@ -1,8 +1,8 @@
 import type { Request, RequestHandler } from 'express';
-import type { ServerResponse } from 'node:http';
 import { performance } from 'node:perf_hooks';
 import { Counter, Gauge, Histogram, Registry, collectDefaultMetrics } from 'prom-client';
 import type { HitBatcher } from './hitBatcher';
+import { createHttpMetrics } from './httpMetrics';
 
 export const metricsRegistry = new Registry();
 
@@ -15,20 +15,11 @@ collectDefaultMetrics({
   eventLoopMonitoringPrecision: 10,
 });
 
-const httpRequestDuration = new Histogram({
-  name: 'http_request_duration_seconds',
-  help: 'Duration of HTTP requests in seconds',
-  labelNames: ['method', 'route', 'status_code'] as const,
-  buckets: [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10],
-  registers: [metricsRegistry],
-});
-
-const httpRequestsTotal = new Counter({
-  name: 'http_requests_total',
-  help: 'Total number of HTTP requests',
-  labelNames: ['method', 'route', 'status_code'] as const,
-  registers: [metricsRegistry],
-});
+const {
+  duration: httpRequestDuration,
+  total: httpRequestsTotal,
+  observeCached,
+} = createHttpMetrics(metricsRegistry);
 
 const storeOperationDuration = new Histogram({
   name: 'store_operation_duration_seconds',
@@ -81,15 +72,7 @@ export const prometheusMiddleware: RequestHandler = (req, res, next) => {
   next();
 };
 
-const cachedRedirectLabels = { method: 'GET', route: '/r/:code', status_code: '302' } as const;
-
-export const observeCachedRedirect = (res: ServerResponse): void => {
-  const start = performance.now();
-  res.once('finish', () => {
-    httpRequestsTotal.inc(cachedRedirectLabels);
-    httpRequestDuration.observe(cachedRedirectLabels, (performance.now() - start) / 1000);
-  });
-};
+export const observeCachedRedirect = observeCached;
 
 export const metricsHandler: RequestHandler = async (_req, res, next) => {
   try {

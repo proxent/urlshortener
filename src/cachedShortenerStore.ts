@@ -5,10 +5,14 @@ import type { HitBatcher, HitCounterEntry } from './hitBatcher';
 
 interface CachedTarget extends HitCounterEntry {
   target: CachedRedirectTarget;
+  previous?: CachedTarget;
+  next?: CachedTarget;
 }
 
 export class CachedShortenerStore implements AppStoreLike {
   private readonly redirectCache = new Map<string, CachedTarget>();
+  private oldest?: CachedTarget;
+  private newest?: CachedTarget;
   private readonly pendingLookups = new Map<string, Promise<CachedTarget | null>>();
   readonly resolveRedirect?: (
     code: string,
@@ -59,11 +63,32 @@ export class CachedShortenerStore implements AppStoreLike {
 
   private findCached(code: string): CachedTarget | undefined {
     const cached = this.redirectCache.get(code);
-    if (cached) {
-      this.redirectCache.delete(code);
-      this.redirectCache.set(code, cached);
-    }
+    if (cached) this.touch(cached);
     return cached;
+  }
+
+  // Maintain exact LRU with one map lookup and pointer updates. Re-inserting a Map
+  // entry on every click creates tombstones and periodically rebuilds its hash table.
+  private unlink(entry: CachedTarget): void {
+    if (entry.previous) entry.previous.next = entry.next;
+    else this.oldest = entry.next;
+    if (entry.next) entry.next.previous = entry.previous;
+    else this.newest = entry.previous;
+    entry.previous = undefined;
+    entry.next = undefined;
+  }
+
+  private append(entry: CachedTarget): void {
+    entry.previous = this.newest;
+    if (this.newest) this.newest.next = entry;
+    else this.oldest = entry;
+    this.newest = entry;
+  }
+
+  private touch(entry: CachedTarget): void {
+    if (entry === this.newest) return;
+    this.unlink(entry);
+    this.append(entry);
   }
 
   private async loadRedirectTarget(code: string): Promise<CachedTarget | null> {
@@ -99,29 +124,35 @@ export class CachedShortenerStore implements AppStoreLike {
   }
 
   private cacheRedirectTarget(target: RedirectTarget): CachedTarget {
-    const entry = this.redirectCache.get(target.code) ?? {
+    const existing = this.redirectCache.get(target.code);
+    if (existing) {
+      if (existing.target.originalUrl !== target.originalUrl) {
+        existing.target.originalUrl = target.originalUrl;
+        existing.target.location = encodeUrl(target.originalUrl);
+        existing.target.responseHeaders = undefined;
+      }
+      this.touch(existing);
+      return existing;
+    }
+    const entry: CachedTarget = {
       code: target.code,
       target: {
         code: target.code,
         originalUrl: target.originalUrl,
         location: encodeUrl(target.originalUrl),
+        responseHeaders: undefined,
       },
       pendingHits: 0,
+      nextDirty: undefined,
+      previous: undefined,
+      next: undefined,
     };
-    if (entry.target.originalUrl !== target.originalUrl) {
-      entry.target.originalUrl = target.originalUrl;
-      entry.target.location = encodeUrl(target.originalUrl);
-    }
-    this.redirectCache.delete(target.code);
     this.redirectCache.set(target.code, entry);
-
-    if (this.redirectCache.size <= this.maxEntries) {
-      return entry;
-    }
-
-    const oldestCode = this.redirectCache.keys().next().value;
-    if (oldestCode) {
-      this.redirectCache.delete(oldestCode);
+    this.append(entry);
+    if (this.redirectCache.size > this.maxEntries && this.oldest) {
+      const evicted = this.oldest;
+      this.unlink(evicted);
+      this.redirectCache.delete(evicted.code);
     }
     return entry;
   }

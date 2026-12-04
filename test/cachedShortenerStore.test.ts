@@ -130,3 +130,21 @@ test('concurrent misses coalesce the database query without losing individual co
   await batcher.flush();
   assert.equal(batcher.stats.sent, 20);
 });
+
+test('linked cache recency matches a reference exact LRU over repeated evictions', async () => {
+  const keys = Array.from({ length: 40 }, (_, i) => `code${i}`);
+  const backing = new CountingStore(new Map(keys.map(code => [code, buildLink(code)])));
+  const store = new CachedShortenerStore(backing, 7);
+  const expected = new Map<string, true>();
+  let misses = 0;
+  let random = 0xdeadbeef;
+  for (let i=0; i<1000; i++) {
+    random = (Math.imul(random, 1664525) + 1013904223) >>> 0;
+    const code = keys[random % keys.length];
+    if (!expected.has(code)) misses++;
+    expected.delete(code); expected.set(code, true);
+    if (expected.size > 7) expected.delete(expected.keys().next().value!);
+    assert.equal((await store.findRedirectTargetByCode(code))?.code, code);
+    assert.equal(backing.findCalls, misses);
+  }
+});

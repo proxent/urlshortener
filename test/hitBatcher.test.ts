@@ -95,3 +95,28 @@ test('limits each transport batch and does not replay an ambiguous failure', asy
   );
   assert.equal(worker.stats.sent, 1);
 });
+
+test('FIFO preserves the initial flush boundary when a popped entry is recorded again', async () => {
+  let release!: () => void;
+  const first = new Promise<void>((resolve) => { release = resolve; });
+  const batches: HitDelta[][] = [];
+  const worker = new HitBatcher(async (batch) => {
+    batches.push(batch);
+    if (batches.length === 1) await first;
+    return accepted(batch);
+  }, 2000, 5000);
+  const oldest = entry('oldest');
+  worker.record(oldest);
+  for (let i = 0; i < 1024; i++) worker.record(entry(`code${i}`));
+  const pending = worker.flush();
+  worker.record(oldest);
+  worker.record(entry('new'));
+  release();
+  await pending;
+  assert.equal(worker.stats.sent, 1025);
+  assert.equal(worker.stats.pending, 2);
+  assert.deepEqual(batches[1], [['code1023', 1]]);
+  await worker.flush();
+  assert.deepEqual(batches[2], [['oldest', 1], ['new', 1]]);
+  assert.deepEqual(worker.stats, { pending: 0, sent: 1027, dropped: 0, unconfirmed: 0, inFlight: 0 });
+});

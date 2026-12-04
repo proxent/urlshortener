@@ -1,5 +1,6 @@
 import path from 'path';
-import type { RequestListener } from 'node:http';
+import { IncomingMessage, ServerResponse, type RequestListener } from 'node:http';
+import { Socket } from 'node:net';
 import express from 'express';
 import helmet from 'helmet';
 import { config } from './config';
@@ -60,19 +61,75 @@ export const createApp = ({ store }: AppDeps) => {
 
 // The generated eight-character codes have an intentionally narrow fast path.
 // All misses, alternate paths, methods and malformed/encoded codes still use Express.
-const generatedRedirectPath = /^\/r\/([A-Za-z0-9_-]{8})(?:\?.*)?$/;
+const generatedCode = /^[A-Za-z0-9_-]{8}$/;
+
+// Helmet's uncustomized policy is static: no per-request CSP nonces or callbacks.
+// Derive the wire values from Helmet itself, never from a manually copied list.
+// If a future policy does anything unexpected, retain the normal middleware path.
+const snapshotDefaultSecurityHeaders = (
+  security: ReturnType<typeof helmet>,
+): string[] | undefined => {
+  if (
+    Object.values(helmet.contentSecurityPolicy.getDefaultDirectives()).some((values) =>
+      Array.from(values).some((value) => typeof value !== 'string'),
+    )
+  )
+    return undefined;
+  const socket = new Socket();
+  try {
+    const request = new IncomingMessage(socket);
+    const response = new ServerResponse(request);
+    let completed = false;
+    security(request, response, (error) => {
+      completed = !error;
+    });
+    if (!completed) return undefined;
+    const pairs: string[] = [];
+    for (const [name, value] of Object.entries(response.getHeaders())) {
+      if (typeof value !== 'string') return undefined;
+      pairs.push(name, value);
+    }
+    return pairs.length > 0 ? pairs : undefined;
+  } catch {
+    return undefined;
+  } finally {
+    socket.destroy();
+  }
+};
 
 export const createHttpHandler = ({ store }: AppDeps): RequestListener => {
   const app = createApp({ store });
   const lookup = store.resolveCachedRedirect?.bind(store);
   if (!lookup) return app;
   const security = helmet();
+  const staticSecurityHeaders = snapshotDefaultSecurityHeaders(security);
   return (req, res) => {
-    if (req.method === 'GET' && req.url) {
-      const match = generatedRedirectPath.exec(req.url);
-      if (match) {
-        const target = lookup(match[1]);
+    const url = req.url;
+    if (
+      req.method === 'GET' &&
+      url &&
+      url.startsWith('/r/') &&
+      (url.length === 11 || url.charCodeAt(11) === 63)
+    ) {
+      const code = url.slice(3, 11);
+      if (generatedCode.test(code)) {
+        const target = lookup(code);
         if (target) {
+          if (staticSecurityHeaders) {
+            // Cache the full header pair array per redirect target. Node owns framing,
+            // Date, keepalive and socket backpressure via its normal ServerResponse.
+            const headers = (target.responseHeaders ??= [
+              ...staticSecurityHeaders,
+              'location',
+              target.location,
+              'content-length',
+              '0',
+            ]);
+            observeCachedRedirect(res);
+            res.writeHead(302, headers);
+            res.end();
+            return;
+          }
           // The very same Helmet defaults apply to the fast path as to Express.
           security(req, res, (error) => {
             if (error) {

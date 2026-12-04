@@ -3,6 +3,7 @@ export type HitDelta = [code: string, count: number];
 export interface HitCounterEntry {
   code: string;
   pendingHits: number;
+  nextDirty?: HitCounterEntry;
 }
 
 export interface HitBatchResult {
@@ -15,7 +16,9 @@ export type HitSink = (batch: HitDelta[]) => Promise<HitBatchResult>;
 export const MAX_HIT_BATCH_ENTRIES = 1024;
 
 export class HitBatcher {
-  private readonly dirty = new Set<HitCounterEntry>();
+  private head?: HitCounterEntry;
+  private tail?: HitCounterEntry;
+  private dirtySize = 0;
   private inFlight: Promise<void> | null = null;
   private timer: NodeJS.Timeout | null = null;
   readonly stats = { pending: 0, sent: 0, dropped: 0, unconfirmed: 0, inFlight: 0 };
@@ -35,11 +38,16 @@ export class HitBatcher {
 
   record(entry: HitCounterEntry): void {
     if (entry.pendingHits === 0) {
-      if (this.dirty.size >= this.maxPendingEntries) {
+      if (this.dirtySize >= this.maxPendingEntries) {
         this.stats.dropped += 1;
         return;
       }
-      this.dirty.add(entry);
+      // pendingHits is already the membership flag: an intrusive FIFO avoids
+      // hashing the same cache entry a second time in a separate Set.
+      if (this.tail) this.tail.nextDirty = entry;
+      else this.head = entry;
+      this.tail = entry;
+      this.dirtySize++;
     }
     entry.pendingHits += 1;
     this.stats.pending += 1;
@@ -69,20 +77,22 @@ export class HitBatcher {
 
   private async drain(): Promise<void> {
     // Bound each flush to the entries pending when it started.
-    let remaining = this.dirty.size;
-    while (remaining > 0 && this.dirty.size > 0) {
+    let remaining = this.dirtySize;
+    while (remaining > 0 && this.dirtySize > 0) {
       const deltas = new Map<string, number>();
       let clicks = 0;
-      let taken = 0;
-      for (const entry of this.dirty) {
+      const taken = Math.min(remaining, this.dirtySize, MAX_HIT_BATCH_ENTRIES);
+      for (let i = 0; i < taken; i++) {
+        const entry = this.head!;
+        this.head = entry.nextDirty;
+        entry.nextDirty = undefined;
+        this.dirtySize--;
         const count = entry.pendingHits;
         deltas.set(entry.code, (deltas.get(entry.code) ?? 0) + count);
         clicks += count;
         entry.pendingHits = 0;
-        this.dirty.delete(entry);
-        taken += 1;
-        if (taken >= Math.min(remaining, MAX_HIT_BATCH_ENTRIES)) break;
       }
+      if (!this.head) this.tail = undefined;
       remaining -= taken;
       this.stats.pending -= clicks;
       this.stats.inFlight = clicks;

@@ -16,6 +16,7 @@ export interface RedirectTarget {
 
 export interface CachedRedirectTarget extends RedirectTarget {
   location: string;
+  responseHeaders?: string[];
 }
 
 export interface ShortenerStoreLike {

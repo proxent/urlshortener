@@ -581,7 +581,7 @@ def main():
     parser.add_argument("--baseline-source")
     parser.add_argument("--pair-order", choices=("ab", "ba"), default="ab")
     parser.add_argument("--allow-store-change", action="store_true")
-    parser.add_argument("--app-cpu-limit", choices=("0.7", "0.8", "1.0"), default="0.7")
+    parser.add_argument("--app-cpu-limit", choices=("0.6", "0.65", "0.7", "0.8", "1.0"), default="0.7")
     parser.add_argument("--db-cpu-limit", choices=("0.95", "0.75", "0.35"), default="0.95")
     parser.add_argument("--db-image", required=True)
     parser.add_argument("--source", required=True)
@@ -608,8 +608,8 @@ def main():
     parser.add_argument("--shorten-inflight", type=int, default=125)
     parser.add_argument("--scheduled-latency", action="store_true")
     args = parser.parse_args()
-    if (args.app_cpu_limit, args.db_cpu_limit) not in (("0.7", "0.95"), ("0.8", "0.75"), ("1.0", "0.35")):
-        raise ValueError("Keep the total app+DB+collector CPU quota unchanged")
+    if (args.app_cpu_limit, args.db_cpu_limit) not in (("0.6", "0.95"), ("0.65", "0.95"), ("0.7", "0.95"), ("0.8", "0.75"), ("1.0", "0.35")):
+        raise ValueError("Keep the total app+DB+collector CPU quota at or below the original allocation")
     args.coarse = CLOSEST_RPS
     if args.explore_rates:
         args.coarse = tuple(int(value) for value in args.explore_rates.split(","))
@@ -625,7 +625,7 @@ def main():
             variants = [("baseline", args.baseline_image), ("candidate", candidate)]
             if args.pair_order == "ba":
                 variants.reverse()
-            seed = lab.design.randrange(2**32)
+            seed = args.trial_seed if args.trial_seed is not None else lab.design.randrange(2**32)
             for variant, image in variants:
                 args.variant, args.image = variant, image
                 lab.trial(args.rate, "probe", seed)
