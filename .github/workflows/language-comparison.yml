@@ -1,4 +1,4 @@
-name: ARM64 language SLO capacity boundary (Node lower-neighbor confirmation, isolated)
+name: ARM64 language SLO capacity boundary (invalid-retry bottleneck confirmation, isolated)
 on:
   push:
     branches:
@@ -18,11 +18,11 @@ env:
 jobs:
   confirm:
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 18
+    timeout-minutes: 24
     strategy:
       fail-fast: false
       matrix:
-        variant: [node]
+        variant: [go, rust]
         repeat: [0, 1, 2]
     steps:
       - uses: actions/checkout@v4
@@ -49,6 +49,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: stable-boundary-confirm-${{ matrix.variant }}-lower-${{ matrix.repeat }}
+          name: stable-boundary-confirm-${{ matrix.variant }}-retry-${{ matrix.repeat }}
           path: /tmp/boundary-confirmation
           retention-days: 14

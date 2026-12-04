@@ -103,12 +103,17 @@ try:
         save(dict(variant=c.variant,mode=c.mode,model=model,grid=GRID,pass_rps=low,
                   adjacent_rps=upper,adjacent_type=evidence.get(upper),tested=evidence))
     elif c.mode=="fixed":
-        rates={"node":[13000,14000,15000,16000],"go":[38000,40000,42000,44000],"rust":[42000,46000,50000,54000,58000,62000]}[c.variant]
+        rates={"node":[16000,17000,18000],"go":[43000,44000],"rust":[44000,46000,48000,50000]}[c.variant]
         order=[rates[(i+c.repeat)%len(rates)] for i in range(len(rates))]
-        seed=[3141592653,2718281828,1618033988][c.repeat]
+        seed=[1058743514,402163041,1823585368][c.repeat]
         evidence={}
         for r in order:
-            evidence[r]=outcome(run(r,"confirm",seed))
+            states=[]
+            for _ in range(2):
+                state=outcome(run(r,"confirm",seed))
+                states.append(state)
+                if state!="invalid":break
+            evidence[r]=states
         save(dict(variant=c.variant,mode=c.mode,repeat=c.repeat,model=model,seed=seed,order=order,tested=evidence))
     else:
         if not c.discovery:raise ValueError("Required discovery artifact")
