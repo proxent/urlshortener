@@ -1,4 +1,4 @@
-name: Rust upper boundary with two preconnected workers on one exclusive CPU
+name: Independent four-core Rust SLO confirmations at one rate per fresh host
 on:
   push:
     branches:
@@ -18,11 +18,13 @@ env:
 jobs:
   measure:
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 30
+    timeout-minutes: 32
     strategy:
       fail-fast: false
+      max-parallel: 9
       matrix:
         repeat: [0, 1, 2]
+        rate: [100000, 103000, 106000, 109000, 112000]
     steps:
       - name: Require four-core Neoverse-N2 runner
         run: |
@@ -35,7 +37,7 @@ jobs:
         run: |
           docker pull --platform linux/arm64 "$DRIVER_IMAGE"
           cd capacity-study
-          g++ -std=c++20 -O3 -pthread native-rust-exclusive-upper.cpp -o native-client -lz
+          g++ -std=c++20 -O3 -pthread native-rust-exclusive-primed.cpp -o native-client -lz
           g++ -std=c++20 -O3 -pthread -static native-fixture.cpp -o native-fixture
           ./native-client selftest
           docker run --rm --network none -e CGO_ENABLED=0 -v "$PWD:/lab" -w /lab "$DRIVER_IMAGE" go build -trimpath -o boundary-client capacity-boundary-client.go
@@ -46,13 +48,6 @@ jobs:
           exec "$base/native-client" "$@"
           EOF
           chmod +x native-driver
-      - name: Independent same-host Qualify each offered rate independently on one exclusive N2 core
-        run: |
-          ulimit -n 65535
-          python3 capacity-study/calibrate-upper.py --client native --cores 1 --rates 98000,100000,102000,104000,106000,108000,110000 --seconds 45 --repeat '${{ matrix.repeat }}' \
-            --source '${{ github.sha }}' --driver "$PWD/capacity-study/native-client" --fixture "$PWD/capacity-study/native-fixture" \
-            --out /tmp/host-calibration
-          echo "Per-rate calibration completed"
       - uses: actions/download-artifact@v4
         with:
           name: language-arm64-images
@@ -63,15 +58,47 @@ jobs:
         run: |
           gzip -dc /tmp/language-images/images.tar.gz | docker load
           docker pull --platform linux/arm64 "$DB_IMAGE"
-      - name: Check for qualified rates
+      - name: Build the independent fixture with the app's Axum, Hyper and Tokio versions
+        run: |
+          set -eu
+          mkdir -p /tmp/axum-fixture/src
+          cp capacity-study/axum-fixture/Cargo.toml /tmp/axum-fixture/
+          cp capacity-study/axum-fixture/main.rs /tmp/axum-fixture/src/
+          id=$(docker create "$RUST_IMAGE")
+          docker cp "$id:/app/build-info/Cargo.lock" /tmp/axum-fixture/original.lock
+          docker rm "$id"
+          cp /tmp/axum-fixture/original.lock /tmp/axum-fixture/Cargo.lock
+          docker pull --platform linux/arm64 rust:1-bookworm
+          docker image inspect -f '{{json .RepoDigests}}' rust:1-bookworm
+          docker run --rm -v /tmp/axum-fixture:/build -w /build rust:1-bookworm cargo build --release
+          cp /tmp/axum-fixture/target/release/rust-calibration-fixture capacity-study/axum-fixture-bin
+          docker run --rm --network none -v "$PWD/capacity-study/axum-fixture-bin:/fixture:ro" --entrypoint /fixture "$RUST_IMAGE" --selftest
+          python3 - <<'PY'
+          import tomllib
+          from pathlib import Path
+          root = Path('/tmp/axum-fixture')
+          def versions(name):
+              pkgs=tomllib.loads((root/name).read_text())['package']
+              return sorted((p['name'],p['version']) for p in pkgs if p['name'] in ('tokio','axum','hyper','hyper-util'))
+          assert versions('original.lock') == versions('Cargo.lock')
+          print('Independent fixture HTTP stack', versions('Cargo.lock'))
+          PY
+      - name: Qualify the exact client against the independent Axum fixture on one N2 core
+        run: |
+          ulimit -n 65535
+          DRIVER_IMAGE="$RUST_IMAGE" python3 capacity-study/qualify-axum-upper.py --client native --cores 1 --rates '${{ matrix.rate }}' --seconds 45 --repeat '${{ matrix.repeat }}' \
+            --source '${{ github.sha }}' --driver "$PWD/capacity-study/native-client" --fixture "$PWD/capacity-study/axum-fixture-bin" \
+            --out /tmp/host-calibration
+          echo "Independent calibration completed"
+      - name: Check for eligible rates
         id: eligible
         run: python3 -c 'import json, os; v=json.load(open("/tmp/host-calibration/result.json")); print("ready="+str(bool(v["max_calibration_pass"])).lower(), file=open(os.environ["GITHUB_OUTPUT"],"a"))'
       - name: Measure only rates passed by the same exclusive generator core
         if: steps.eligible.outputs.ready == 'true'
         run: |
           ulimit -n 65535
-          python3 capacity-study/rust-exclusive-upper.py --mode confirm --variant rust --repeat '${{ matrix.repeat }}' \
-            --rates 98000,100000,102000,104000,106000,108000,110000 --source '${{ github.sha }}' \
+          python3 capacity-study/rust-exclusive-final.py --mode confirm --variant rust --repeat '${{ matrix.repeat }}' \
+            --rates '${{ matrix.rate }}' --source '${{ github.sha }}' \
             --driver "$PWD/capacity-study/native-driver" --native-binary "$PWD/capacity-study/native-client" \
             --calibration /tmp/host-calibration --out /tmp/study/boundary-confirm-rust-${{ matrix.repeat }}
       - name: Independently recompute SLO and counters from every scheduled request
@@ -82,7 +109,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: rust-exclusive-upper-rep-${{ matrix.repeat }}-attempt-${{ github.run_attempt }}
+          name: rust-fresh-${{ matrix.rate }}-rep-${{ matrix.repeat }}-attempt-${{ github.run_attempt }}
           path: |
             /tmp/host-calibration
             /tmp/study
