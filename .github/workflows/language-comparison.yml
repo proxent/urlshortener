@@ -1,0 +1,92 @@
+name: ARM64 language comparison (isolated)
+
+on:
+  push:
+    branches:
+      - codex/language-comparison-20261204
+
+permissions:
+  contents: read
+
+env:
+  NODE_IMAGE: local/language-node:3a9e9aaf
+  GO_APP_IMAGE: local/language-go:study
+  RUST_IMAGE: local/language-rust:study
+  DB_IMAGE: postgres@sha256:83abe4d94e4c5087eb7c3d2663ca876a9e6023746e5be468fda1d6e7152b4054
+  DRIVER_IMAGE: golang@sha256:f6751d823c26342f9506c03797d2527668d095b0a15f1862cddb4d927a7a4ced
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build and test all three architectures (no registry push)
+        run: |
+          docker build -t "$NODE_IMAGE" .
+          docker build -f language-study/go/Dockerfile -t "$GO_APP_IMAGE" .
+          docker build -f language-study/rust/Dockerfile -t "$RUST_IMAGE" .
+          mkdir -p /tmp/language-images
+          docker image inspect "$NODE_IMAGE" "$GO_APP_IMAGE" "$RUST_IMAGE" >/tmp/language-images/images.json
+          docker run --rm --network none --entrypoint cat "$GO_APP_IMAGE" /app/build-info/go.mod >/tmp/language-images/go.mod
+          docker run --rm --network none --entrypoint cat "$GO_APP_IMAGE" /app/build-info/go.sum >/tmp/language-images/go.sum
+          docker run --rm --network none --entrypoint cat "$RUST_IMAGE" /app/build-info/Cargo.lock >/tmp/language-images/Cargo.lock
+          docker save "$NODE_IMAGE" "$GO_APP_IMAGE" "$RUST_IMAGE" | gzip -1 >/tmp/language-images/images.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: language-arm64-images
+          path: /tmp/language-images
+          compression-level: 0
+          retention-days: 7
+
+  comparison:
+    needs: build
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: a
+            order: node,go,rust
+            seed: 2229673195
+          - id: b
+            order: go,rust,node
+            seed: 597283485
+          - id: c
+            order: rust,node,go
+            seed: 4122058609
+    env:
+      GOGC: "400"
+      GOMEMLIMIT: "1536MiB"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: language-arm64-images
+          path: /tmp/language-images
+      - name: Load exact images and prepare internal-only client
+        run: |
+          gzip -dc /tmp/language-images/images.tar.gz | docker load
+          docker pull --platform linux/arm64 "$DB_IMAGE" &
+          docker pull --platform linux/arm64 "$DRIVER_IMAGE" &
+          wait
+          docker run --rm --network none -e CGO_ENABLED=0 -v "$PWD/capacity-study:/lab" -w /lab "$DRIVER_IMAGE" go build -trimpath -o capacity-client capacity-client.go
+      - name: Three matched variants at 10k RPS on the same host
+        run: |
+          python3 capacity-study/language-capacity.py --image "$NODE_IMAGE" --go-image "$GO_APP_IMAGE" --rust-image "$RUST_IMAGE" \
+            --variant-order '${{ matrix.order }}' --db-image "$DB_IMAGE" --source "${{ github.sha }}" \
+            --baseline-source 3a9e9aaff825ebdfb5504202111b9269bf3f26cf --k6 "$PWD/capacity-study/capacity-client" \
+            --bridge --scheduled-latency --allow-store-change --prime-cache --app-cpu-limit 0.8 --db-cpu-limit 0.75 \
+            --rate 10000 --trial-seed '${{ matrix.seed }}' --warmup-rate 3200 --explore-warmup 8 --explore-measure 45 \
+            --redirect-inflight 2500 --shorten-inflight 400 --out /tmp/language-results
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: language-comparison-${{ matrix.id }}
+          path: /tmp/language-results
+          retention-days: 14

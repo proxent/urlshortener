@@ -1,0 +1,23 @@
+[package]
+name = "urlshortener-lab"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+axum = "=0.8.9"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "time", "sync"] }
+sqlx = { version = "=0.8.6", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-native-roots", "postgres", "chrono"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+serde_json = "1"
+url = "2"
+percent-encoding = "2"
+lru = "0.12"
+prometheus = "0.14"
+getrandom = "0.3"
+subtle = "2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
