@@ -1,4 +1,4 @@
-name: Rust capacity with preconnected clients and one-third share on the DB core
+name: Rust lower-bound confirmation with two workers on one exclusive CPU
 on:
   push:
     branches:
@@ -18,7 +18,7 @@ env:
 jobs:
   measure:
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 25
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -35,7 +35,7 @@ jobs:
         run: |
           docker pull --platform linux/arm64 "$DRIVER_IMAGE"
           cd capacity-study
-          g++ -std=c++20 -O3 -pthread native-rust-weighted.cpp -o native-client -lz
+          g++ -std=c++20 -O3 -pthread native-rust-onecore.cpp -o native-client -lz
           g++ -std=c++20 -O3 -pthread -static native-fixture.cpp -o native-fixture
           ./native-client selftest
           docker run --rm --network none -e CGO_ENABLED=0 -v "$PWD:/lab" -w /lab "$DRIVER_IMAGE" go build -trimpath -o boundary-client capacity-boundary-client.go
@@ -46,13 +46,13 @@ jobs:
           exec "$base/native-client" "$@"
           EOF
           chmod +x native-driver
-      - name: Independent same-host 95k RPS calibration (45s, two generator cores)
+      - name: Independent same-host Qualify each offered rate independently on one exclusive N2 core
         run: |
           ulimit -n 65535
-          python3 capacity-study/calibrate-generator.py --client native --cores 2 --rates 95000 --seconds 45 --repeat '${{ matrix.repeat }}' \
+          python3 capacity-study/calibrate-generator.py --client native --cores 1 --rates 72000,75000,80000,85000,90000,95000 --seconds 45 --repeat '${{ matrix.repeat }}' \
             --source '${{ github.sha }}' --driver "$PWD/capacity-study/native-client" --fixture "$PWD/capacity-study/native-fixture" \
             --out /tmp/host-calibration
-          python3 -c 'import json; v=json.load(open("/tmp/host-calibration/result.json")); assert v["max_calibration_pass"]==95000 and all(t["passed"] for t in v["outcomes"])'
+          python3 -c 'import json; v=json.load(open("/tmp/host-calibration/result.json")); assert v["max_calibration_pass"] is not None'
       - uses: actions/download-artifact@v4
         with:
           name: language-arm64-images
@@ -63,21 +63,21 @@ jobs:
         run: |
           gzip -dc /tmp/language-images/images.tar.gz | docker load
           docker pull --platform linux/arm64 "$DB_IMAGE"
-      - name: Measure fixed Rust service layout with shared-core validity gates
+      - name: Measure only rates passed by the same exclusive generator core
         run: |
           ulimit -n 65535
-          python3 capacity-study/rust-weighted.py --mode confirm --variant rust --repeat '${{ matrix.repeat }}' \
-            --rates 70000,80000,85000,88000,90000,92000,95000 --source '${{ github.sha }}' \
+          python3 capacity-study/rust-dedicated.py --mode confirm --variant rust --repeat '${{ matrix.repeat }}' \
+            --rates 72000,75000,80000,85000,90000,95000 --source '${{ github.sha }}' \
             --driver "$PWD/capacity-study/native-driver" --native-binary "$PWD/capacity-study/native-client" \
-            --calibration /tmp/host-calibration --out /tmp/study/shared-boundary-confirm-rust-${{ matrix.repeat }}
+            --calibration /tmp/host-calibration --out /tmp/study/boundary-confirm-rust-${{ matrix.repeat }}
       - name: Independently recompute SLO and counters from every scheduled request
         run: |
-          cp capacity-study/verify-rust-weighted.mjs /tmp/study/verify-rust.mjs
+          cp capacity-study/verify-rust-dedicated.mjs /tmp/study/verify-rust.mjs
           node /tmp/study/verify-rust.mjs
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: rust-weighted-rep-${{ matrix.repeat }}-attempt-${{ github.run_attempt }}
+          name: rust-onecore-rep-${{ matrix.repeat }}-attempt-${{ github.run_attempt }}
           path: |
             /tmp/host-calibration
             /tmp/study
