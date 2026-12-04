@@ -1,0 +1,55 @@
+name: Cache counters with revised CPU allocation
+
+on:
+  push:
+    branches:
+      - codex/cache-counter-tuned-20261203
+
+permissions:
+  contents: read
+
+jobs:
+  capacity:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 38
+    strategy:
+      fail-fast: false
+      matrix:
+        assignment: [a, b, c]
+    env:
+      GOGC: "400"
+      GOMEMLIMIT: "1536MiB"
+      IMAGE: local/cache-counter-study:${{ github.sha }}
+      DATABASE_IMAGE: postgres@sha256:83abe4d94e4c5087eb7c3d2663ca876a9e6023746e5be468fda1d6e7152b4054
+      GO_IMAGE: golang@sha256:f6751d823c26342f9506c03797d2527668d095b0a15f1862cddb4d927a7a4ced
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build the isolated candidate image
+        run: docker build -t "$IMAGE" .
+      - name: Compile the isolated client
+        run: |
+          docker pull --platform linux/arm64 "$DATABASE_IMAGE"
+          docker pull --platform linux/arm64 "$GO_IMAGE"
+          docker run --rm --platform linux/arm64 --network none -e CGO_ENABLED=0 \
+            -v "$PWD/capacity-study:/lab" -w /lab "$GO_IMAGE" \
+            go build -trimpath -o capacity-client capacity-client.go
+          ./capacity-study/capacity-client version
+      - name: Measure responses and cache counter accuracy
+        run: |
+          python3 capacity-study/capacity.py \
+            --image "$IMAGE" --db-image "$DATABASE_IMAGE" \
+            --source "${{ github.sha }}" \
+            --k6 "$PWD/capacity-study/capacity-client" \
+            --bridge --verify-rates "10000" --app-cpu-limit 1.0 --db-cpu-limit 0.35 --scheduled-latency --verify-only \
+            --redirect-inflight 2500 --shorten-inflight 400 \
+            --warmup-rate 3200 --warmup 40 --measure 75 --repeats 3 --grid 100 --retry-invalid 1 \
+            --out /tmp/urlshortener-capacity-results
+      - name: Archive saturation checks
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cache-counter-tuned-10000-${{ matrix.assignment }}-arm64-results
+          path: /tmp/urlshortener-capacity-results
+          retention-days: 14

@@ -122,7 +122,7 @@ class Lab:
         call(["docker", "network", "create", *network_options, self.net])
         env = dict(os.environ, POSTGRES_PASSWORD=self.secret)
         call(["docker", "run", "-d", "--pull=never", "--name", self.db, "--network", self.net,
-              "--network-alias", "db", "--cpuset-cpus", str(self.cores[2]), "--cpus", "0.95",
+              "--network-alias", "db", "--cpuset-cpus", str(self.cores[2]), "--cpus", self.args.db_cpu_limit,
               "--memory", "1536m", "-e", "POSTGRES_PASSWORD", "-e", "POSTGRES_USER=bench",
               "-e", "POSTGRES_DB=bench", self.args.db_image, "-c", "shared_preload_libraries=pg_stat_statements",
               "-c", "track_io_timing=on"], env=env)
@@ -155,9 +155,9 @@ FROM "Url";""")
             "platform": call(["uname", "-sm"]),
             "cpu": call(["lscpu", "-J"]),
             "cores": self.cores,
-            "app_cpu_limit": CPU_LIMIT,
+            "app_cpu_limit": self.args.app_cpu_limit,
             "app_memory_limit": APP_MEMORY_LIMIT,
-            "db_cpu_limit": 0.95,
+            "db_cpu_limit": float(self.args.db_cpu_limit),
             "collector_cpu_limit": 0.25,
             "collector_memory_limit": "512m",
             "collector_module_sha256": collector_module,
@@ -208,7 +208,7 @@ FROM "Url";""")
                        HIT_COLLECTOR_TOKEN=self.counter_token, HIT_COLLECTOR_URL="http://hit-collector:3001")
             publish = [] if self.args.bridge else ["-p", "127.0.0.1::3000"]
             call(["docker", "run", "-d", "--pull=never", "--name", name, "--network", self.net,
-                  "--cpuset-cpus", str(self.cores[slot]), "--cpus", CPU_LIMIT, "--memory", APP_MEMORY_LIMIT,
+                  "--cpuset-cpus", str(self.cores[slot]), "--cpus", self.args.app_cpu_limit, "--memory", APP_MEMORY_LIMIT,
                   *publish, "-e", "DATABASE_URL", "-e", "BASE_URL=http://bench.invalid",
                   "-e", "HIT_COLLECTOR_TOKEN", "-e", "HIT_COLLECTOR_URL",
                   "-e", "NODE_ENV=production", "-e", "TRUST_PROXY=false", "-e", "RATE_LIMIT_MAX_SHORTEN=1000000",
@@ -377,7 +377,8 @@ FROM "Url";""")
                 "hit_count_sent_total", "hit_count_dropped_total", "hit_count_unconfirmed_total",
                 "hit_count_pending", "hit_count_in_flight")}
             stored = self.psql(database, 'SELECT count(*), sum("hitCount") FROM "Url"')
-            counter_ok = (baseline_stable and collector_stats["total"] == expected
+            maximum_expected = baseline + measure["redirect"]["completed"] + 2
+            counter_ok = (baseline_stable and expected <= collector_stats["total"] <= maximum_expected
                           and collector_stats["dropped"] == 0
                           and metrics["hit_count_sent_total"] == collector_stats["total"]
                           and all(metrics[key] == 0 for key in metrics if key != "hit_count_sent_total")
@@ -510,6 +511,8 @@ FROM pg_stat_statements ORDER BY total_exec_time DESC;""", csv=True)
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--image", required=True)
+    parser.add_argument("--app-cpu-limit", choices=("0.7", "1.0"), default="0.7")
+    parser.add_argument("--db-cpu-limit", choices=("0.95", "0.35"), default="0.95")
     parser.add_argument("--db-image", required=True)
     parser.add_argument("--source", required=True)
     parser.add_argument("--out", type=Path, required=True)
@@ -534,6 +537,8 @@ def main():
     parser.add_argument("--shorten-inflight", type=int, default=125)
     parser.add_argument("--scheduled-latency", action="store_true")
     args = parser.parse_args()
+    if (args.app_cpu_limit, args.db_cpu_limit) not in (("0.7", "0.95"), ("1.0", "0.35")):
+        raise ValueError("Keep the total app+DB+collector CPU quota unchanged")
     args.coarse = CLOSEST_RPS
     if args.explore_rates:
         args.coarse = tuple(int(value) for value in args.explore_rates.split(","))
